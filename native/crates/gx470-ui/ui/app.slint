@@ -28,6 +28,7 @@ import { Gx470MediaView } from "gx470_media.slint";
 import { Gx470YtmState, YtmPlaylistItem, YtmTrackItem } from "gx470_ytm.slint";
 import { Gx470ProjectionView } from "gx470_projection.slint";
 import { Gx470CameraView } from "gx470_camera.slint";
+import { Gx470SettingsView } from "gx470_settings.slint";
 import { Gx470ClimateDock } from "climate_dock.slint";
 
 export { Theme, Ui, Focus, FocusZone, Page, PhoneState, TabData, TouchPhase, SpectrumState, SettingsState, ScreenKind, RowData, RowKind, PickData, KnobData, WheelData, MediaSource, MediaText, Press, DabState, StationData, SourceData, OverlayState, MaskData, ViewArea, TouchCalibrationState, Keyboard, KeyboardMode, KeyKind, KeyData, KeyRow, InteractionState, InteractionChoice, GxTheme, Gx470State, Gx470MapState, MapSearchItem, MapSavedPlaceItem, MapStepItem, MapAltRouteItem, MapWaypointItem, MapLaneItem, Gx470YtmState, YtmPlaylistItem, YtmTrackItem }
@@ -83,21 +84,51 @@ export component AppWindow inherits Window {
     property <bool> full-projection: !Gx470State.show-home && !Gx470State.show-map && root.page == Page.projection && root.phone == PhoneState.streaming;
     property <bool> showing-home: Gx470State.show-home && root.page != Page.interaction && !root.full-projection;
     property <bool> showing-map: Gx470State.show-map && !Gx470State.show-home && root.page != Page.interaction && !root.full-projection;
+    property <bool> showing-ytm: !root.showing-home && !root.showing-map && root.page == Page.media && !root.local-video && Gx470YtmState.active;
+    property <bool> map-kb-active: root.showing-map && Gx470MapState.search-open && Gx470MapState.keyboard-open && Keyboard.available;
+    property <bool> ytm-kb-active: root.showing-ytm && Gx470YtmState.drawer-tab == 2 && Gx470YtmState.keyboard-open && Keyboard.available;
+    property <bool> dock-kb-active: root.map-kb-active || root.ytm-kb-active;
+    changed dock-kb-active => {
+        if (self.dock-kb-active) {
+            Keyboard.open(KeyboardMode.text);
+        } else {
+            Keyboard.close();
+        }
+    }
     changed showing-map => {
         if (!self.showing-map) {
             Gx470MapState.voice-listening = false;
             Gx470MapState.keyboard-open = false;
-            Keyboard.close();
         }
     }
-    property <bool> show-header: !root.full-projection
-        && !root.showing-map
-        && root.page != Page.camera
+    changed showing-ytm => {
+        if (!self.showing-ytm) {
+            Gx470YtmState.keyboard-open = false;
+        }
+    }
+    property <bool> show-top-bar: !root.full-projection
         && root.page != Page.interaction
         && !(root.page == Page.media && root.local-video && !root.showing-home && !root.showing-map);
-    property <length> header-height: root.show-header ? 38px : 0px;
+    property <bool> floating-top-bar: root.showing-map || (!root.showing-home && root.page == Page.camera);
+    property <length> header-height: (root.show-top-bar && !root.floating-top-bar) ? 42px : 0px;
 
     public function wake-nav() {}
+
+    pure function nav-maneuver-icon(key: string) -> image {
+        if (key == "left") { return @image-url("../../livi-ui/ui/icons/TurnLeft.svg"); }
+        if (key == "right") { return @image-url("../../livi-ui/ui/icons/TurnRight.svg"); }
+        if (key == "slight-left") { return @image-url("../../livi-ui/ui/icons/TurnSlightLeft.svg"); }
+        if (key == "slight-right") { return @image-url("../../livi-ui/ui/icons/TurnSlightRight.svg"); }
+        if (key == "sharp-left") { return @image-url("../../livi-ui/ui/icons/TurnSharpLeft.svg"); }
+        if (key == "sharp-right") { return @image-url("../../livi-ui/ui/icons/TurnSharpRight.svg"); }
+        if (key == "merge") { return @image-url("../../livi-ui/ui/icons/Merge.svg"); }
+        if (key == "fork-left") { return @image-url("../../livi-ui/ui/icons/ForkLeft.svg"); }
+        if (key == "fork-right") { return @image-url("../../livi-ui/ui/icons/ForkRight.svg"); }
+        if (key == "roundabout") { return @image-url("../../livi-ui/ui/icons/RoundaboutRight.svg"); }
+        if (key == "uturn") { return @image-url("../../livi-ui/ui/icons/UTurnLeft.svg"); }
+        if (key == "arrive") { return @image-url("../../livi-ui/ui/icons/Flag.svg"); }
+        return @image-url("../../livi-ui/ui/icons/Straight.svg");
+    }
 
     title: "GX470 Headunit";
     default-font-family: "Roboto";
@@ -108,7 +139,9 @@ export component AppWindow inherits Window {
     background: transparent;
 
     in property <bool> keep-safe-area: true;
-    property <length> gx470-dock-height: Gx470State.dock-open ? 190px : 74px;
+    property <length> gx470-dock-height: root.dock-kb-active
+        ? max(240px, climate-dock.desired-keyboard-height)
+        : (Gx470State.dock-open ? 190px : 74px);
     animate gx470-dock-height { duration: 280ms; easing: cubic-bezier(0.32, 0.72, 0, 1); }
 
     property <length> inset-left: root.keep-safe-area ? self.safe-area-insets.left : 0px;
@@ -129,215 +162,8 @@ export component AppWindow inherits Window {
     init => {
         Ui.height = self.area-height;
         Ui.width = self.area-width;
-    }
-
-    // Unified Slim 38px Status Rail (Home, Media, Projection Idle, Settings)
-    if root.show-header: Rectangle {
-        x: root.inset-left;
-        y: root.inset-top;
-        width: root.content-width;
-        height: root.header-height;
-        background: GxTheme.bg;
-
-        HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
-            spacing: 10px;
-
-            // Brand on Home & Settings (prevents duplicate Settings headers)
-            if root.showing-home || (!root.showing-map && root.page == Page.settings): HorizontalLayout {
-                spacing: 0px;
-                Text {
-                    text: "LEXUS";
-                    color: GxTheme.accent-warm;
-                    font-size: 11px;
-                    font-weight: 500;
-                    letter-spacing: 2.6px;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: "  GX 470";
-                    color: GxTheme.text-secondary;
-                    font-size: 11px;
-                    font-weight: 400;
-                    letter-spacing: 2.0px;
-                    vertical-alignment: center;
-                }
-            }
-
-            // Back chip + Page title on Map, Media & Projection Idle
-            if !root.showing-home && (root.showing-map || root.page != Page.settings): HorizontalLayout {
-                spacing: 10px;
-
-                Rectangle {
-                    width: 68px;
-                    height: 26px;
-                    y: 6px;
-                    border-radius: 13px;
-                    background: home-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
-                    border-width: 1px;
-                    border-color: GxTheme.hairline;
-
-                    HorizontalLayout {
-                        alignment: center;
-                        spacing: 3px;
-                        Image {
-                            width: 11px;
-                            height: 11px;
-                            y: (parent.height - self.height) / 2;
-                            source: @image-url("../../livi-ui/ui/icons/ArrowBackIosOutlined.svg");
-                            colorize: GxTheme.text-primary;
-                        }
-                        Text {
-                            text: "Home";
-                            color: GxTheme.text-primary;
-                            font-size: 11.5px;
-                            font-weight: 500;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    home-ta := TouchArea {
-                        clicked => {
-                            Gx470MapState.keyboard-open = false;
-                            Keyboard.close();
-                            Gx470State.show-home = true;
-                            Gx470State.show-map = false;
-                            root.page = Page.media;
-                            root.page-chosen(Page.media);
-                        }
-                    }
-                }
-
-                Text {
-                    text: root.showing-map ? "Navigation" : (root.page == Page.projection ? "Projection" : "Media");
-                    color: GxTheme.text-primary;
-                    font-size: 13.5px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                }
-            }
-
-            Rectangle { horizontal-stretch: 1; }
-
-            if Gx470State.vitals-alert > 0: Rectangle {
-                width: 66px;
-                height: 22px;
-                y: 8px;
-                border-radius: 11px;
-                background: Gx470State.vitals-alert >= 2 ? GxTheme.danger-soft : GxTheme.heat-soft;
-                border-width: 1px;
-                border-color: Gx470State.vitals-alert >= 2 ? GxTheme.danger-border : GxTheme.heat-border;
-
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 4px;
-                    Image {
-                        width: 11px;
-                        height: 11px;
-                        y: (parent.height - self.height) / 2;
-                        source: @image-url("../../livi-ui/ui/icons/WarningAmberOutlined.svg");
-                        colorize: Gx470State.vitals-alert >= 2 ? GxTheme.accent-rec : GxTheme.accent-heat;
-                    }
-                    Text {
-                        text: Gx470State.vitals-alert >= 2 ? "ALERT" : "WARN";
-                        color: Gx470State.vitals-alert >= 2 ? GxTheme.accent-rec-fg : GxTheme.accent-heat-fg;
-                        font-size: 8.5px;
-                        font-weight: 600;
-                        letter-spacing: 0.6px;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            Rectangle {
-                width: 24px;
-                height: 24px;
-                y: 7px;
-                border-radius: 8px;
-                background: Gx470State.reverse-gear ? GxTheme.danger-soft : GxTheme.surface;
-                border-width: 1px;
-                border-color: Gx470State.reverse-gear ? GxTheme.danger-border : GxTheme.hairline;
-
-                Text {
-                    text: Gx470State.gear-label;
-                    color: Gx470State.reverse-gear ? GxTheme.accent-rec-fg : GxTheme.text-primary;
-                    font-size: 10px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-
-            Rectangle {
-                width: 46px;
-                height: 24px;
-                y: 7px;
-                border-radius: 12px;
-                background: theme-ta.pressed ? GxTheme.surface-pressed : GxTheme.surface;
-                border-width: 1px;
-                border-color: GxTheme.hairline;
-
-                Text {
-                    text: Gx470State.theme-mode == "light" ? "DAY" : (Gx470State.theme-mode == "dark" ? "NIGHT" : "AUTO");
-                    color: GxTheme.accent-warm;
-                    font-size: 8.5px;
-                    font-weight: 600;
-                    letter-spacing: 0.6px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                theme-ta := TouchArea { clicked => { Gx470State.cycle-theme-mode(); } }
-            }
-
-            Text {
-                text: Gx470State.outside-temp;
-                color: GxTheme.text-secondary;
-                font-size: 12px;
-                font-weight: 400;
-                vertical-alignment: center;
-            }
-
-            Rectangle {
-                width: 52px;
-                height: 24px;
-                y: 7px;
-                border-radius: 12px;
-                background: rec-ta.pressed ? GxTheme.surface-pressed : GxTheme.surface;
-                border-width: 1px;
-                border-color: GxTheme.hairline;
-
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 5px;
-                    Rectangle {
-                        width: 5px;
-                        height: 5px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 2.5px;
-                        background: Gx470State.dashcam-rec ? GxTheme.accent-rec : GxTheme.rec-dot-off;
-                    }
-                    Text {
-                        text: "REC";
-                        color: Gx470State.dashcam-rec ? GxTheme.rec-pill-text : GxTheme.rec-text-off;
-                        font-size: 9px;
-                        font-weight: 500;
-                        letter-spacing: 0.6px;
-                        vertical-alignment: center;
-                    }
-                }
-
-                rec-ta := TouchArea { clicked => { Gx470State.toggle-dashcam(); } }
-            }
-
-            if !root.showing-home: Text {
-                text: root.clock;
-                color: GxTheme.text-secondary;
-                font-size: 12px;
-                font-weight: 400;
-                vertical-alignment: center;
-            }
+        if (self.dock-kb-active) {
+            Keyboard.open(KeyboardMode.text);
         }
     }
 
@@ -452,7 +278,7 @@ export component AppWindow inherits Window {
             spectrum-changed(on) => { root.spectrum-changed(on); }
         }
 
-        if !root.showing-home && !root.showing-map && root.page == Page.settings: SettingsView {
+        if !root.showing-home && !root.showing-map && root.page == Page.settings: Gx470SettingsView {
             width: parent.width;
             height: parent.height;
         }
@@ -482,14 +308,364 @@ export component AppWindow inherits Window {
         width: root.content-width;
         height: root.height - root.inset-top - root.inset-bottom;
         bottom-overlay-inset: root.gx470-dock-height;
-        clock: root.clock;
-        go-home => {
+        bt-title: root.track-title;
+        bt-artist: root.artist;
+        bt-artwork: root.artwork;
+        bt-has-artwork: root.has-artwork;
+        bt-playing: root.playing;
+        bt-progress: root.progress;
+        open-media => {
             Gx470MapState.keyboard-open = false;
             Keyboard.close();
-            Gx470State.show-home = true;
+            Gx470State.show-home = false;
             Gx470State.show-map = false;
+            if root.track-title == "" || Gx470YtmState.active {
+                Gx470YtmState.set-active(true);
+            }
             root.page = Page.media;
             root.page-chosen(Page.media);
+        }
+        bt-play-pause => { root.play-pause(); }
+        bt-next => { root.next(); }
+    }
+
+    // UNIFIED TOP BAR ACROSS ALL SCREENS: [Time] [Temp] [Light/Dark] ... [Screen Additions]
+    if root.show-top-bar: top-bar := Rectangle {
+        property <color> pill-bg: root.floating-top-bar ? GxTheme.floating-bg : GxTheme.surface;
+        property <color> pill-border: root.floating-top-bar ? GxTheme.hairline-strong : GxTheme.hairline;
+        x: root.inset-left;
+        y: root.inset-top;
+        width: root.content-width;
+        height: 42px;
+        background: root.floating-top-bar ? transparent : GxTheme.bg;
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 6px;
+
+            // 1. Time Pill
+            Rectangle {
+                width: 56px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: top-bar.pill-bg;
+                border-width: 1px;
+                border-color: top-bar.pill-border;
+
+                Text {
+                    text: root.clock;
+                    color: GxTheme.text-primary;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 2. Outside Temperature Pill
+            Rectangle {
+                width: 50px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: top-bar.pill-bg;
+                border-width: 1px;
+                border-color: top-bar.pill-border;
+
+                Text {
+                    text: Gx470State.outside-temp;
+                    color: GxTheme.text-secondary;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 3. Light / Dark Mode Toggle Pill
+            Rectangle {
+                width: 66px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: theme-ta.pressed ? GxTheme.surface-pressed : top-bar.pill-bg;
+                border-width: 1px;
+                border-color: top-bar.pill-border;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Image {
+                        width: 13px;
+                        height: 13px;
+                        y: (parent.height - self.height) / 2;
+                        source: Gx470State.theme-mode == "light"
+                            ? @image-url("../../livi-ui/ui/icons/Brightness6Outlined.svg")
+                            : (Gx470State.theme-mode == "dark"
+                                ? @image-url("../../livi-ui/ui/icons/DarkModeOutlined.svg")
+                                : @image-url("../../livi-ui/ui/icons/BrightnessAutoOutlined.svg"));
+                        colorize: GxTheme.accent-warm;
+                    }
+                    Text {
+                        text: Gx470State.theme-mode == "light" ? "DAY" : (Gx470State.theme-mode == "dark" ? "NIGHT" : "AUTO");
+                        color: GxTheme.accent-warm;
+                        font-size: 9px;
+                        font-weight: 600;
+                        letter-spacing: 0.6px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                theme-ta := TouchArea { clicked => { Gx470State.cycle-theme-mode(); } }
+            }
+
+            // Center Slot: Active Turn-by-Turn Pill whenever navigating off the Map screen
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 42px;
+
+                if !root.showing-map && Gx470MapState.route-active: nav-pill := Rectangle {
+                    property <string> step-label: Gx470MapState.route-arrived
+                        ? ("Arrived · " + (Gx470MapState.arrived-dest != "" ? Gx470MapState.arrived-dest : Gx470MapState.route-dest))
+                        : (Gx470MapState.rerouting
+                            ? "Rerouting…"
+                            : (Gx470MapState.route-street != ""
+                                ? Gx470MapState.route-street
+                                : (Gx470MapState.route-maneuver != "" ? Gx470MapState.route-maneuver : Gx470MapState.route-dest)));
+                    property <bool> show-dist: !Gx470MapState.route-arrived && !Gx470MapState.rerouting && Gx470MapState.route-turn-dist != "";
+
+                    x: max(0px, (parent.width - self.width) / 2);
+                    y: 7px;
+                    width: min(parent.width, nav-pill-row.preferred-width);
+                    height: 28px;
+                    border-radius: 14px;
+                    background: nav-pill-ta.pressed
+                        ? GxTheme.surface-pressed
+                        : (Gx470MapState.route-arrived
+                            ? GxTheme.ok-soft
+                            : (root.floating-top-bar ? GxTheme.floating-active-bg : GxTheme.cool-soft));
+                    border-width: 1px;
+                    border-color: Gx470MapState.route-arrived ? GxTheme.ok-border : GxTheme.cool-border;
+                    clip: true;
+
+                    nav-pill-row := HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 10px;
+                        spacing: 5px;
+
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: root.nav-maneuver-icon(Gx470MapState.route-arrived ? "arrive" : Gx470MapState.route-icon);
+                            colorize: Gx470MapState.route-arrived ? GxTheme.accent-ok : GxTheme.accent-cool-fg;
+                        }
+
+                        if nav-pill.show-dist: Text {
+                            text: Gx470MapState.route-turn-dist;
+                            color: GxTheme.text-primary;
+                            font-size: 11px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        if nav-pill.show-dist && nav-pill.step-label != "": Text {
+                            text: "·";
+                            color: GxTheme.accent-cool-fg;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        if nav-pill.step-label != "": Text {
+                            horizontal-stretch: 1;
+                            text: nav-pill.step-label;
+                            color: GxTheme.text-primary;
+                            font-size: 11px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    nav-pill-ta := TouchArea {
+                        clicked => {
+                            Gx470YtmState.keyboard-open = false;
+                            Keyboard.close();
+                            Gx470State.show-home = false;
+                            Gx470State.show-map = true;
+                            root.page = Page.media;
+                            root.page-chosen(Page.media);
+                        }
+                    }
+                }
+            }
+
+            // Screen-Specific Right Additions: Media [YT Music | Phone] toggle
+            if !root.showing-home && !root.showing-map && root.page == Page.media && !root.local-video: Rectangle {
+                width: 82px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: top-bar.pill-bg;
+                border-width: 1px;
+                border-color: top-bar.pill-border;
+
+                HorizontalLayout {
+                    padding: 2.5px;
+                    spacing: 3px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 11px;
+                        background: top-ytm-ta.pressed
+                            ? GxTheme.surface-pressed
+                            : (Gx470YtmState.active ? GxTheme.chip-active-bg : transparent);
+                        border-width: Gx470YtmState.active ? 1px : 0px;
+                        border-color: GxTheme.chip-active-border;
+
+                        Rectangle {
+                            width: 16px;
+                            height: 16px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: Gx470YtmState.active ? #ff2a3c : GxTheme.text-muted;
+
+                            Rectangle {
+                                width: 12px;
+                                height: 12px;
+                                x: 2px;
+                                y: 2px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #ffffffaa;
+                                background: transparent;
+                            }
+
+                            Path {
+                                width: 7px;
+                                height: 7px;
+                                x: 4.8px;
+                                y: 4.5px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: "M8 5v14l11-7z";
+                                fill: #ffffff;
+                            }
+                        }
+
+                        top-ytm-ta := TouchArea {
+                            clicked => {
+                                Gx470YtmState.set-active(true);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 11px;
+                        background: top-phone-ta.pressed
+                            ? GxTheme.surface-pressed
+                            : (!Gx470YtmState.active ? GxTheme.chip-active-bg : transparent);
+                        border-width: !Gx470YtmState.active ? 1px : 0px;
+                        border-color: GxTheme.chip-active-border;
+
+                        Image {
+                            width: 15px;
+                            height: 15px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../../livi-ui/ui/icons/PhoneIphoneOutlined.svg");
+                            colorize: !Gx470YtmState.active ? GxTheme.text-primary : GxTheme.text-secondary;
+                        }
+
+                        top-phone-ta := TouchArea {
+                            clicked => {
+                                Gx470YtmState.keyboard-open = false;
+                                Keyboard.close();
+                                Gx470YtmState.set-active(false);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Screen-Specific Right Additions: Camera REVERSE + Guides
+            if !root.showing-home && !root.showing-map && root.page == Page.camera && Gx470State.reverse-gear: Rectangle {
+                width: 62px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: GxTheme.danger-soft;
+                border-width: 1px;
+                border-color: GxTheme.danger-border;
+
+                Text {
+                    text: "REVERSE";
+                    color: GxTheme.accent-rec-fg;
+                    font-size: 9px;
+                    font-weight: 600;
+                    letter-spacing: 0.7px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.showing-home && !root.showing-map && root.page == Page.camera: Rectangle {
+                width: 64px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: cam-guides-ta.pressed
+                    ? GxTheme.surface-pressed
+                    : (Gx470State.guidelines-on ? GxTheme.chip-active-bg : top-bar.pill-bg);
+                border-width: 1px;
+                border-color: Gx470State.guidelines-on ? GxTheme.hairline-strong : top-bar.pill-border;
+
+                Text {
+                    text: "Guides";
+                    color: Gx470State.guidelines-on ? GxTheme.text-primary : GxTheme.text-secondary;
+                    font-size: 11px;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                cam-guides-ta := TouchArea { clicked => { Gx470State.guidelines-on = !Gx470State.guidelines-on; } }
+            }
+
+            // Vehicle Vitals Alert
+            if Gx470State.vitals-alert > 0: Rectangle {
+                width: 64px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: Gx470State.vitals-alert >= 2 ? GxTheme.danger-soft : GxTheme.heat-soft;
+                border-width: 1px;
+                border-color: Gx470State.vitals-alert >= 2 ? GxTheme.danger-border : GxTheme.heat-border;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Image {
+                        width: 11px;
+                        height: 11px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../../livi-ui/ui/icons/WarningAmberOutlined.svg");
+                        colorize: Gx470State.vitals-alert >= 2 ? GxTheme.accent-rec : GxTheme.accent-heat;
+                    }
+                    Text {
+                        text: Gx470State.vitals-alert >= 2 ? "ALERT" : "WARN";
+                        color: Gx470State.vitals-alert >= 2 ? GxTheme.accent-rec-fg : GxTheme.accent-heat-fg;
+                        font-size: 8.5px;
+                        font-weight: 600;
+                        letter-spacing: 0.6px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
     }
 
@@ -508,7 +684,7 @@ export component AppWindow inherits Window {
         height: root.height;
     }
 
-    Gx470ClimateDock {
+    climate-dock := Gx470ClimateDock {
         x: root.content-left;
         y: root.height - root.inset-bottom - root.gx470-dock-height;
         width: root.content-width;
@@ -516,9 +692,41 @@ export component AppWindow inherits Window {
         active-page: root.page;
         phone: root.phone;
         transparent-backdrop: root.showing-map;
+        keyboard-mode: root.dock-kb-active;
+        keyboard-has-query: root.map-kb-active
+            ? (Gx470MapState.search-query != "")
+            : (Gx470YtmState.search-query != "");
+        viewport-height: root.height - root.inset-top - root.inset-bottom;
+        keyboard-type-char(ch) => {
+            if (root.map-kb-active) {
+                Gx470MapState.type-char(ch);
+            } else if (root.ytm-kb-active) {
+                Gx470YtmState.type-char(ch);
+            }
+        }
+        keyboard-clear => {
+            if (root.map-kb-active) {
+                Gx470MapState.search-query = "";
+                Gx470MapState.clear-search();
+            } else if (root.ytm-kb-active) {
+                Gx470YtmState.search-query = "";
+                Gx470YtmState.clear-search();
+            }
+        }
+        keyboard-dismiss => {
+            if (root.map-kb-active) {
+                Gx470MapState.keyboard-open = false;
+            }
+            if (root.ytm-kb-active) {
+                Gx470YtmState.keyboard-open = false;
+            }
+        }
         select-page(p) => {
             Gx470MapState.keyboard-open = false;
-            Keyboard.close();
+            if (p != Page.media) {
+                Gx470YtmState.keyboard-open = false;
+                Keyboard.close();
+            }
             Gx470State.show-home = false;
             Gx470State.show-map = false;
             root.page = p;
@@ -526,6 +734,7 @@ export component AppWindow inherits Window {
         }
         select-home => {
             Gx470MapState.keyboard-open = false;
+            Gx470YtmState.keyboard-open = false;
             Keyboard.close();
             Gx470State.show-home = true;
             Gx470State.show-map = false;
@@ -533,6 +742,7 @@ export component AppWindow inherits Window {
             root.page-chosen(Page.media);
         }
         select-map => {
+            Gx470YtmState.keyboard-open = false;
             Gx470State.show-home = false;
             Gx470State.show-map = true;
             root.page = Page.media;

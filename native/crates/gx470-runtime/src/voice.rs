@@ -80,6 +80,14 @@ pub enum VoiceIntent {
     SetVoiceMode(VoiceMode),
     SetAvoidTolls(bool),
     SetAvoidHighways(bool),
+    MusicPlayQuery(String),
+    MusicPause,
+    MusicResume,
+    MusicNext,
+    MusicPrev,
+    MusicSetShuffle(bool),
+    MusicLike,
+    MusicStartRadio,
 }
 
 const FILLER_PREFIXES: &[&str] = &[
@@ -174,7 +182,59 @@ pub fn parse_voice_intent(raw: &str) -> Option<VoiceIntent> {
         | "drive to work" | "route to work" | "head to work" => {
             return Some(VoiceIntent::NavigateWork);
         }
+        "pause" | "pause music" | "pause song" | "pause track" | "stop music"
+        | "stop playing" => {
+            return Some(VoiceIntent::MusicPause);
+        }
+        "resume" | "resume music" | "play music" | "continue music" | "unpause" => {
+            return Some(VoiceIntent::MusicResume);
+        }
+        "next" | "next song" | "next track" | "skip" | "skip song" | "skip track" => {
+            return Some(VoiceIntent::MusicNext);
+        }
+        "previous" | "previous song" | "previous track" | "last song" | "prev song"
+        | "prev track" => {
+            return Some(VoiceIntent::MusicPrev);
+        }
+        "shuffle" | "shuffle on" | "turn on shuffle" | "enable shuffle" => {
+            return Some(VoiceIntent::MusicSetShuffle(true));
+        }
+        "shuffle off" | "turn off shuffle" | "disable shuffle" => {
+            return Some(VoiceIntent::MusicSetShuffle(false));
+        }
+        "like" | "like song" | "like this song" | "like track" | "favorite this song"
+        | "thumbs up" => {
+            return Some(VoiceIntent::MusicLike);
+        }
+        "start radio" | "play radio" | "radio" | "play similar music"
+        | "play similar songs" => {
+            return Some(VoiceIntent::MusicStartRadio);
+        }
         _ => {}
+    }
+
+    const MUSIC_PLAY_PREFIXES: &[&str] = &[
+        "play song ",
+        "play track ",
+        "play music ",
+        "play playlist ",
+        "listen to ",
+        "put on ",
+        "play ",
+    ];
+    for prefix in MUSIC_PLAY_PREFIXES {
+        if lower.starts_with(prefix) {
+            let query = cleaned[prefix.len()..].trim().to_string();
+            if query.eq_ignore_ascii_case("music") {
+                return Some(VoiceIntent::MusicResume);
+            }
+            if query.eq_ignore_ascii_case("radio") {
+                return Some(VoiceIntent::MusicStartRadio);
+            }
+            if !query.is_empty() {
+                return Some(VoiceIntent::MusicPlayQuery(query));
+            }
+        }
     }
 
     const ADD_STOP_PREFIXES: &[&str] = &[

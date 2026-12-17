@@ -2,48 +2,95 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { GxTheme } from "theme.slint";
+import { Keyboard } from "../../livi-ui/ui/keyboard.slint";
 
 export struct YtmPlaylistItem {
     id: string,
+    browse-id: string,
     title: string,
     subtitle: string,
+    artwork: image,
+    has-artwork: bool,
+    pinned: bool,
 }
 
 export struct YtmTrackItem {
     id: string,
     title: string,
     artist: string,
+    album: string,
     duration: string,
+    artwork: image,
+    has-artwork: bool,
+    liked: bool,
 }
 
 export global Gx470YtmState {
     in-out property <bool> active: true;
     in-out property <bool> connected: false;
+    in-out property <string> video-id: "";
     in-out property <string> title: "Midnight City";
     in-out property <string> artist: "M83";
     in-out property <string> album: "Hurry Up, We're Dreaming";
     in-out property <string> playlist: "Late Night Drive";
+    in-out property <image> artwork;
+    in-out property <bool> has-artwork: false;
+    in-out property <color> accent-glow: #c8a97e28;
+    in-out property <color> accent-border: #c8a97e55;
     in-out property <bool> playing: false;
     in-out property <float> progress: 0.34;
     in-out property <string> elapsed-text: "1:22";
-    in-out property <string> remaining-text: "-2:41";
+    in-out property <string> remaining-text: "-2:42";
+    in-out property <bool> liked: false;
+    in-out property <bool> shuffle: false;
+    in-out property <int> repeat-mode: 0;
+    in-out property <string> source-label: "YouTube Music Catalog";
     in-out property <[YtmPlaylistItem]> playlists;
     in-out property <[YtmTrackItem]> queue;
     in-out property <int> active-queue-index: 0;
     in-out property <[YtmTrackItem]> search-results;
+    in-out property <[YtmPlaylistItem]> search-playlists;
+    in-out property <[string]> search-suggestions;
+    in-out property <[YtmTrackItem]> recent-tracks;
+    in-out property <[string]> recent-searches;
     in-out property <string> search-query: "";
+    in-out property <int> search-filter: 0;
+    in-out property <bool> search-loading: false;
+    in-out property <bool> keyboard-open: false;
+    in-out property <bool> driving-focus: false;
+    in-out property <bool> voice-listening: false;
+    in-out property <string> voice-status: "";
     in-out property <int> drawer-tab: 0;
+    in-out property <bool> signed-in: false;
+    in-out property <string> account-name: "";
+    in-out property <bool> auth-in-progress: false;
+    in-out property <string> auth-status: "";
+    in-out property <bool> has-saved-profile: false;
 
     callback play-pause();
     callback prev();
     callback next();
     callback seek(float);
-    callback play-playlist(string);
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback toggle-like();
+    callback start-radio();
+    callback play-playlist(string, string, string);
+    callback toggle-pin-playlist(string, string, string, string);
+    callback play-recent(string);
     callback play-queue(int);
-    callback search(string);
+    callback search-edited(string);
+    callback search-submit(string);
+    callback clear-search();
+    callback set-search-filter(int);
     callback play-search(string);
-    callback switch-to-bt();
+    callback voice-search();
+    callback type-char(string);
     callback set-active(bool);
+    callback start-sign-in();
+    callback connect-saved-session();
+    callback cancel-sign-in();
+    callback sign-out();
 }
 
 component DrawerTabButton inherits Rectangle {
@@ -70,41 +117,84 @@ component DrawerTabButton inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+component ArtworkThumb inherits Rectangle {
+    in property <image> artwork;
+    in property <bool> has-artwork: false;
+    in property <bool> active: false;
+    in property <length> fallback-icon-size: 18px;
+    in property <length> corner-radius: 10px;
+
+    border-radius: root.corner-radius;
+    background: root.active ? GxTheme.accent-warm-soft : GxTheme.surface-elevated;
+    border-width: 1px;
+    border-color: root.active ? GxTheme.accent-warm-mid : GxTheme.hairline;
+    clip: true;
+
+    if root.has-artwork: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.artwork;
+        image-fit: cover;
+    }
+
+    if !root.has-artwork: Image {
+        width: root.fallback-icon-size;
+        height: root.fallback-icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.active
+            ? @image-url("../../livi-ui/ui/icons/GraphicEqOutlined.svg")
+            : @image-url("../../livi-ui/ui/icons/MusicNoteOutlined.svg");
+        colorize: root.active ? GxTheme.accent-warm : GxTheme.text-secondary;
+    }
+
+    if root.has-artwork && root.active: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #08080b8a;
+
+        Image {
+            width: max(16px, root.fallback-icon-size);
+            height: max(16px, root.fallback-icon-size);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("../../livi-ui/ui/icons/GraphicEqOutlined.svg");
+            colorize: GxTheme.accent-warm;
+        }
+    }
+}
+
 component TrackRow inherits Rectangle {
     in property <string> title;
     in property <string> artist;
+    in property <string> album;
     in property <string> duration;
+    in property <image> artwork;
+    in property <bool> has-artwork: false;
     in property <bool> active: false;
+    in property <bool> liked: false;
     callback clicked();
 
-    height: 54px;
-    border-radius: 12px;
+    height: 60px;
+    border-radius: 13px;
     background: ta.pressed ? GxTheme.surface-pressed : (root.active ? GxTheme.accent-warm-soft : GxTheme.surface);
     border-width: 1px;
     border-color: root.active ? GxTheme.accent-warm-mid : GxTheme.hairline;
 
     HorizontalLayout {
-        padding-left: 14px;
+        padding-left: 10px;
         padding-right: 14px;
         spacing: 12px;
 
-        Rectangle {
-            width: 32px;
-            height: 32px;
+        ArtworkThumb {
+            width: 44px;
+            height: 44px;
             y: (parent.height - self.height) / 2;
-            border-radius: 9px;
-            background: root.active ? GxTheme.accent-warm : GxTheme.surface-elevated;
-
-            Image {
-                width: 16px;
-                height: 16px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                source: root.active
-                    ? @image-url("../../livi-ui/ui/icons/GraphicEqOutlined.svg")
-                    : @image-url("../../livi-ui/ui/icons/MusicNoteOutlined.svg");
-                colorize: root.active ? GxTheme.on-primary : GxTheme.text-secondary;
-            }
+            artwork: root.artwork;
+            has-artwork: root.has-artwork;
+            active: root.active;
+            corner-radius: 10px;
+            fallback-icon-size: 18px;
         }
 
         VerticalLayout {
@@ -120,15 +210,32 @@ component TrackRow inherits Rectangle {
                 overflow: elide;
             }
             Text {
-                text: root.artist;
+                text: root.album != "" ? (root.artist + " · " + root.album) : root.artist;
                 color: GxTheme.text-secondary;
                 font-size: 11px;
                 overflow: elide;
             }
         }
 
+        if root.liked: Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+
+            Path {
+                width: 12px;
+                height: 12px;
+                x: 2px;
+                y: 2px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z";
+                fill: GxTheme.accent-warm;
+            }
+        }
+
         Text {
-            text: root.duration;
+            text: root.duration != "0:00" ? root.duration : "";
             color: GxTheme.text-muted;
             font-size: 11.5px;
             vertical-alignment: center;
@@ -138,95 +245,684 @@ component TrackRow inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+component PlaylistCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <image> artwork;
+    in property <bool> has-artwork: false;
+    in property <bool> active: false;
+    in property <bool> pinned: false;
+    in property <bool> show-pin-button: false;
+    callback clicked();
+    callback pin-clicked();
+
+    height: 82px;
+    border-radius: GxTheme.radius-md;
+    background: ta.pressed ? GxTheme.surface-pressed : (root.active ? GxTheme.accent-warm-soft : GxTheme.surface);
+    border-width: 1px;
+    border-color: root.active ? GxTheme.accent-warm-mid : GxTheme.hairline;
+    clip: true;
+
+    Rectangle {
+        x: 12px;
+        y: 0px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: GxTheme.specular;
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 12px;
+        spacing: 11px;
+
+        ArtworkThumb {
+            width: 58px;
+            height: 58px;
+            y: (parent.height - self.height) / 2;
+            artwork: root.artwork;
+            has-artwork: root.has-artwork;
+            active: root.active;
+            corner-radius: 12px;
+            fallback-icon-size: 22px;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            Text {
+                text: root.title;
+                color: GxTheme.text-primary;
+                font-size: 13.5px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.subtitle;
+                color: GxTheme.text-muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        if root.show-pin-button: Rectangle {
+            width: 34px;
+            height: 34px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: pin-ta.pressed ? GxTheme.surface-pressed : (root.pinned ? GxTheme.accent-warm-soft : GxTheme.chip-bg);
+            border-width: 1px;
+            border-color: root.pinned ? GxTheme.accent-warm-mid : GxTheme.hairline;
+
+            Image {
+                width: 16px;
+                height: 16px;
+                x: 9px;
+                y: 9px;
+                source: root.pinned
+                    ? @image-url("../../livi-ui/ui/icons/StarRounded.svg")
+                    : @image-url("../../livi-ui/ui/icons/StarBorderRounded.svg");
+                colorize: root.pinned ? GxTheme.accent-warm : GxTheme.text-secondary;
+            }
+            pin-ta := TouchArea { clicked => { root.pin-clicked(); } }
+        }
+    }
+
+    if !root.show-pin-button && root.pinned: Image {
+        x: parent.width - 18px;
+        y: 7px;
+        width: 11px;
+        height: 11px;
+        source: @image-url("../../livi-ui/ui/icons/StarRounded.svg");
+        colorize: GxTheme.accent-warm;
+    }
+}
+
 export component Gx470YtmView inherits Rectangle {
     property <bool> dragging: false;
     property <float> drag-share: 0.0;
     property <float> shown-progress: root.dragging ? root.drag-share : clamp(Gx470YtmState.progress, 0.0, 1.0);
+    property <bool> kb-active: Gx470YtmState.drawer-tab == 2 && Gx470YtmState.keyboard-open && Keyboard.available;
+    property <int> drawer-tab-prop: Gx470YtmState.drawer-tab;
+
+    changed drawer-tab-prop => {
+        if (self.drawer-tab-prop != 2 && Gx470YtmState.keyboard-open) {
+            Gx470YtmState.keyboard-open = false;
+        }
+    }
 
     background: GxTheme.bg;
 
     VerticalLayout {
         padding-left: 18px;
         padding-right: 18px;
-        padding-top: 6px;
-        padding-bottom: 14px;
-        spacing: 12px;
+        padding-top: 4px;
+        padding-bottom: 12px;
+        spacing: 10px;
 
-        // Status Header Row: Live Bridge vs Offline BT Fallback
-        HorizontalLayout {
-            height: 30px;
-            spacing: 8px;
+        // Compact Voice Listening Bar inside YouTube Music
+        if Gx470YtmState.voice-listening: Rectangle {
+            height: 40px;
+            border-radius: 13px;
+            background: GxTheme.cool-soft;
+            border-width: 1px;
+            border-color: GxTheme.accent-cool-fg;
 
-            Rectangle {
-                width: status-row.preferred-width + 18px;
-                height: 26px;
-                y: 2px;
-                border-radius: 13px;
-                background: Gx470YtmState.connected ? GxTheme.ok-soft : GxTheme.chip-bg;
-                border-width: 1px;
-                border-color: Gx470YtmState.connected ? GxTheme.ok-border : GxTheme.hairline;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
 
-                status-row := HorizontalLayout {
-                    padding-left: 9px;
-                    padding-right: 9px;
-                    spacing: 6px;
-                    Rectangle {
-                        width: 6px;
-                        height: 6px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 3px;
-                        background: Gx470YtmState.connected ? GxTheme.accent-ok : GxTheme.accent-warm;
-                    }
-                    Text {
-                        text: Gx470YtmState.connected ? "YTM Bridge Live" : "Offline · Demo / BT Fallback";
-                        color: Gx470YtmState.connected ? GxTheme.accent-ok : GxTheme.text-secondary;
-                        font-size: 10.5px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                    }
+                Image {
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("../../livi-ui/ui/icons/MicNoneOutlined.svg");
+                    colorize: GxTheme.accent-cool-fg;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: Gx470YtmState.voice-status != "" ? Gx470YtmState.voice-status : "Listening for music command…";
+                    color: GxTheme.text-primary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Cancel";
+                    color: GxTheme.accent-cool-fg;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
                 }
             }
+            TouchArea { clicked => { Gx470YtmState.voice-search(); } }
+        }
 
-            Rectangle { horizontal-stretch: 1; }
+        // FULL-STAGE DRIVING FOCUS VIEW
+        if Gx470YtmState.driving-focus && !root.kb-active: Rectangle {
+            vertical-stretch: 1;
+            border-radius: GxTheme.radius-lg;
+            background: @linear-gradient(150deg, Gx470YtmState.accent-glow 0%, GxTheme.surface 62%);
+            border-width: 1px;
+            border-color: Gx470YtmState.accent-border;
+            clip: true;
 
-            if !Gx470YtmState.connected: Rectangle {
-                width: 96px;
-                height: 28px;
-                y: 1px;
-                border-radius: 14px;
-                background: bt-ta.pressed ? GxTheme.surface-pressed : GxTheme.surface;
-                border-width: 1px;
-                border-color: GxTheme.hairline-strong;
+            Rectangle {
+                x: 18px;
+                y: 0px;
+                width: parent.width - 36px;
+                height: 1px;
+                background: GxTheme.specular;
+            }
 
+            VerticalLayout {
+                padding: 18px;
+                spacing: 14px;
+
+                // Top Bar: Playlist / Source Badge + Exit Focus
                 HorizontalLayout {
-                    alignment: center;
-                    spacing: 5px;
-                    Image {
-                        width: 13px;
-                        height: 13px;
-                        y: (parent.height - self.height) / 2;
-                        source: @image-url("../../livi-ui/ui/icons/BluetoothOutlined.svg");
-                        colorize: GxTheme.accent-cool-fg;
+                    height: 32px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: min(260px, df-src-txt.preferred-width + 20px);
+                        height: 28px;
+                        y: 2px;
+                        border-radius: 14px;
+                        background: GxTheme.chip-bg;
+                        border-width: 1px;
+                        border-color: GxTheme.hairline;
+
+                        df-src-txt := Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: Gx470YtmState.playlist != ""
+                                ? (Gx470YtmState.playlist + " · " + Gx470YtmState.source-label)
+                                : Gx470YtmState.source-label;
+                            color: GxTheme.accent-warm;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                     }
-                    Text {
-                        text: "BT Audio";
-                        color: GxTheme.text-primary;
-                        font-size: 11px;
-                        font-weight: 500;
-                        vertical-alignment: center;
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Rectangle {
+                        width: 102px;
+                        height: 32px;
+                        border-radius: 16px;
+                        background: df-exit-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                        border-width: 1px;
+                        border-color: GxTheme.hairline;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 5px;
+                            Image {
+                                width: 14px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../../livi-ui/ui/icons/ExpandMore.svg");
+                                colorize: GxTheme.text-primary;
+                            }
+                            Text {
+                                text: "Queue & List";
+                                color: GxTheme.text-primary;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        df-exit-ta := TouchArea { clicked => { Gx470YtmState.driving-focus = false; } }
                     }
                 }
-                bt-ta := TouchArea { clicked => { Gx470YtmState.switch-to-bt(); } }
+
+                // Centered 176x176 Album Art
+                HorizontalLayout {
+                    alignment: center;
+                    height: 176px;
+
+                    Rectangle {
+                        width: 176px;
+                        height: 176px;
+                        border-radius: 24px;
+                        background: GxTheme.surface-elevated;
+                        border-width: 1px;
+                        border-color: Gx470YtmState.accent-border;
+                        drop-shadow-blur: 18px;
+                        drop-shadow-offset-y: 6px;
+                        drop-shadow-color: GxTheme.shadow-color;
+                        clip: true;
+
+                        if Gx470YtmState.has-artwork: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: Gx470YtmState.artwork;
+                            image-fit: cover;
+                        }
+                        if !Gx470YtmState.has-artwork: Image {
+                            width: 56px;
+                            height: 56px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../../livi-ui/ui/icons/LibraryMusicOutlined.svg");
+                            colorize: GxTheme.accent-warm;
+                        }
+                    }
+                }
+
+                // Track Title + Artist/Album
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: Gx470YtmState.title != "" ? Gx470YtmState.title : "YouTube Music";
+                        color: GxTheme.text-primary;
+                        font-size: 22px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: Gx470YtmState.album != ""
+                            ? (Gx470YtmState.artist + " · " + Gx470YtmState.album)
+                            : Gx470YtmState.artist;
+                        color: GxTheme.text-secondary;
+                        font-size: 14px;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                // Scrubber + Clocks
+                VerticalLayout {
+                    spacing: 4px;
+
+                    Rectangle {
+                        height: 28px;
+                        Rectangle {
+                            y: 11px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: GxTheme.track-bg;
+                            clip: true;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * root.shown-progress;
+                                height: parent.height;
+                                background: GxTheme.accent-warm;
+                            }
+                        }
+                        Rectangle {
+                            x: clamp(parent.width * root.shown-progress - self.width / 2, 0px, max(0px, parent.width - self.width));
+                            y: (parent.height - self.height) / 2;
+                            width: root.dragging ? 16px : 14px;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: GxTheme.accent-warm;
+                            border-width: 2px;
+                            border-color: GxTheme.on-primary;
+                        }
+                        TouchArea {
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) {
+                                    root.dragging = true;
+                                    root.drag-share = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                } else if (e.kind == PointerEventKind.up && root.dragging) {
+                                    root.dragging = false;
+                                    Gx470YtmState.seek(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0));
+                                } else if (e.kind == PointerEventKind.cancel) {
+                                    root.dragging = false;
+                                }
+                            }
+                            moved => {
+                                if (root.dragging) {
+                                    root.drag-share = clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0);
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        Text {
+                            text: Gx470YtmState.elapsed-text;
+                            color: GxTheme.text-muted;
+                            font-size: 12px;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: Gx470YtmState.remaining-text;
+                            color: GxTheme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+
+                // Oversized 5-Button Driving Transport Bar
+                HorizontalLayout {
+                    height: 66px;
+                    alignment: center;
+                    spacing: 18px;
+
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        y: 9px;
+                        border-radius: 15px;
+                        background: df-shuf-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.shuffle ? GxTheme.accent-warm-soft : GxTheme.chip-bg);
+                        border-width: 1px;
+                        border-color: Gx470YtmState.shuffle ? GxTheme.accent-warm-mid : GxTheme.hairline;
+                        Image {
+                            width: 22px;
+                            height: 22px;
+                            x: 13px;
+                            y: 13px;
+                            source: @image-url("../../livi-ui/ui/icons/Shuffle.svg");
+                            colorize: Gx470YtmState.shuffle ? GxTheme.accent-warm : GxTheme.text-secondary;
+                        }
+                        df-shuf-ta := TouchArea { clicked => { Gx470YtmState.toggle-shuffle(); } }
+                    }
+
+                    Rectangle {
+                        width: 58px;
+                        height: 58px;
+                        y: 4px;
+                        border-radius: 17px;
+                        background: df-prev-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                        border-width: 1px;
+                        border-color: GxTheme.hairline;
+                        Image {
+                            width: 28px;
+                            height: 28px;
+                            x: 15px;
+                            y: 15px;
+                            source: @image-url("../../livi-ui/ui/icons/SkipPrevious.svg");
+                            colorize: GxTheme.text-primary;
+                        }
+                        df-prev-ta := TouchArea { clicked => { Gx470YtmState.prev(); } }
+                    }
+
+                    Rectangle {
+                        width: 78px;
+                        height: 66px;
+                        border-radius: 20px;
+                        background: df-pp-ta.pressed ? GxTheme.primary-pressed : GxTheme.text-primary;
+                        Image {
+                            width: 32px;
+                            height: 32px;
+                            x: (parent.width - self.width) / 2 + (Gx470YtmState.playing ? 0px : 2px);
+                            y: (parent.height - self.height) / 2;
+                            source: Gx470YtmState.playing
+                                ? @image-url("../../livi-ui/ui/icons/Pause.svg")
+                                : @image-url("../../livi-ui/ui/icons/PlayArrow.svg");
+                            colorize: GxTheme.on-primary;
+                        }
+                        df-pp-ta := TouchArea { clicked => { Gx470YtmState.play-pause(); } }
+                    }
+
+                    Rectangle {
+                        width: 58px;
+                        height: 58px;
+                        y: 4px;
+                        border-radius: 17px;
+                        background: df-next-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                        border-width: 1px;
+                        border-color: GxTheme.hairline;
+                        Image {
+                            width: 28px;
+                            height: 28px;
+                            x: 15px;
+                            y: 15px;
+                            source: @image-url("../../livi-ui/ui/icons/SkipNext.svg");
+                            colorize: GxTheme.text-primary;
+                        }
+                        df-next-ta := TouchArea { clicked => { Gx470YtmState.next(); } }
+                    }
+
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        y: 9px;
+                        border-radius: 15px;
+                        background: df-rep-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.repeat-mode > 0 ? GxTheme.accent-warm-soft : GxTheme.chip-bg);
+                        border-width: 1px;
+                        border-color: Gx470YtmState.repeat-mode > 0 ? GxTheme.accent-warm-mid : GxTheme.hairline;
+                        Image {
+                            width: 22px;
+                            height: 22px;
+                            x: 13px;
+                            y: 13px;
+                            source: Gx470YtmState.repeat-mode == 2
+                                ? @image-url("../../livi-ui/ui/icons/RepeatOne.svg")
+                                : @image-url("../../livi-ui/ui/icons/Repeat.svg");
+                            colorize: Gx470YtmState.repeat-mode > 0 ? GxTheme.accent-warm : GxTheme.text-secondary;
+                        }
+                        df-rep-ta := TouchArea { clicked => { Gx470YtmState.cycle-repeat(); } }
+                    }
+                }
+
+                // Driving Action Pills: Like + Start Radio
+                HorizontalLayout {
+                    height: 46px;
+                    spacing: 12px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 46px;
+                        border-radius: 15px;
+                        background: df-like-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.liked ? GxTheme.danger-soft : GxTheme.chip-bg);
+                        border-width: 1px;
+                        border-color: Gx470YtmState.liked ? GxTheme.danger-border : GxTheme.hairline;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            Path {
+                                width: 18px;
+                                height: 18px;
+                                y: 14px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z";
+                                fill: Gx470YtmState.liked ? GxTheme.accent-rec : transparent;
+                                stroke: Gx470YtmState.liked ? GxTheme.accent-rec : GxTheme.text-secondary;
+                                stroke-width: 1.7px;
+                            }
+                            Text {
+                                text: Gx470YtmState.liked ? "Liked" : "Like Song";
+                                color: Gx470YtmState.liked ? GxTheme.accent-rec : GxTheme.text-primary;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        df-like-ta := TouchArea { clicked => { Gx470YtmState.toggle-like(); } }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 46px;
+                        border-radius: 15px;
+                        background: df-rad-ta.pressed ? GxTheme.surface-pressed : GxTheme.accent-warm-soft;
+                        border-width: 1px;
+                        border-color: GxTheme.accent-warm-mid;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            Image {
+                                width: 18px;
+                                height: 18px;
+                                y: 14px;
+                                source: @image-url("../../livi-ui/ui/icons/RadioOutlined.svg");
+                                colorize: GxTheme.accent-warm;
+                            }
+                            Text {
+                                text: "Start Radio";
+                                color: GxTheme.accent-warm;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        df-rad-ta := TouchArea { clicked => { Gx470YtmState.start-radio(); } }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                // 1-Tap Up Next Footer Preview
+                if Gx470YtmState.queue.length > 0: df-next-footer := Rectangle {
+                    property <int> next-idx: Gx470YtmState.active-queue-index + 1 < Gx470YtmState.queue.length
+                        ? (Gx470YtmState.active-queue-index + 1)
+                        : 0;
+                    height: 64px;
+                    border-radius: 16px;
+                    background: GxTheme.surface-elevated;
+                    border-width: 1px;
+                    border-color: GxTheme.hairline;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 12px;
+                        spacing: 10px;
+
+                        ArtworkThumb {
+                            width: 44px;
+                            height: 44px;
+                            y: 10px;
+                            artwork: Gx470YtmState.queue[df-next-footer.next-idx].artwork;
+                            has-artwork: Gx470YtmState.queue[df-next-footer.next-idx].has-artwork;
+                            corner-radius: 10px;
+                            fallback-icon-size: 18px;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+
+                            Text {
+                                text: "UP NEXT · TRACK " + (df-next-footer.next-idx + 1) + " OF " + Gx470YtmState.queue.length;
+                                color: GxTheme.accent-warm;
+                                font-size: 9.5px;
+                                font-weight: 600;
+                                letter-spacing: 0.7px;
+                            }
+                            Text {
+                                text: Gx470YtmState.queue[df-next-footer.next-idx].title + " — " + Gx470YtmState.queue[df-next-footer.next-idx].artist;
+                                color: GxTheme.text-primary;
+                                font-size: 13px;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                        }
+
+                        Image {
+                            width: 18px;
+                            height: 18px;
+                            y: 23px;
+                            source: @image-url("../../livi-ui/ui/icons/SkipNext.svg");
+                            colorize: GxTheme.text-secondary;
+                        }
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            Gx470YtmState.play-queue(df-next-footer.next-idx);
+                        }
+                    }
+                }
             }
         }
 
-        // Compact Now Playing Obsidian/Platinum Card
-        Rectangle {
-            height: 184px;
-            border-radius: GxTheme.radius-lg;
-            background: GxTheme.surface;
+        // Compact Mini Now Playing Bar while typing on Tab 2
+        if root.kb-active: Rectangle {
+            height: 62px;
+            border-radius: GxTheme.radius-md;
+            background: @linear-gradient(135deg, Gx470YtmState.accent-glow 0%, GxTheme.surface 72%);
             border-width: 1px;
-            border-color: GxTheme.hairline-strong;
+            border-color: Gx470YtmState.accent-border;
+            clip: true;
+
+            TouchArea { clicked => { Gx470YtmState.keyboard-open = false; } }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                spacing: 10px;
+
+                ArtworkThumb {
+                    width: 44px;
+                    height: 44px;
+                    y: (parent.height - self.height) / 2;
+                    artwork: Gx470YtmState.artwork;
+                    has-artwork: Gx470YtmState.has-artwork;
+                    corner-radius: 10px;
+                    fallback-icon-size: 20px;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: Gx470YtmState.title != "" ? Gx470YtmState.title : "YouTube Music";
+                        color: GxTheme.text-primary;
+                        font-size: 14px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: Gx470YtmState.artist != "" ? Gx470YtmState.artist : "Select playlist or track";
+                        color: GxTheme.text-secondary;
+                        font-size: 11.5px;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 12px;
+                    background: mini-pp-ta.pressed ? GxTheme.primary-pressed : GxTheme.text-primary;
+
+                    Image {
+                        width: 20px;
+                        height: 20px;
+                        x: (parent.width - self.width) / 2 + (Gx470YtmState.playing ? 0px : 1px);
+                        y: (parent.height - self.height) / 2;
+                        source: Gx470YtmState.playing
+                            ? @image-url("../../livi-ui/ui/icons/Pause.svg")
+                            : @image-url("../../livi-ui/ui/icons/PlayArrow.svg");
+                        colorize: GxTheme.on-primary;
+                    }
+                    mini-pp-ta := TouchArea { clicked => { Gx470YtmState.play-pause(); } }
+                }
+            }
+        }
+
+        // Studio Now Playing Obsidian / Platinum Hero Card
+        if !Gx470YtmState.driving-focus && !root.kb-active: Rectangle {
+            height: 222px;
+            border-radius: GxTheme.radius-lg;
+            background: @linear-gradient(135deg, Gx470YtmState.accent-glow 0%, GxTheme.surface 68%);
+            border-width: 1px;
+            border-color: Gx470YtmState.accent-border;
             clip: true;
 
             Rectangle {
@@ -238,24 +934,36 @@ export component Gx470YtmView inherits Rectangle {
             }
 
             VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
+                padding: 15px;
+                spacing: 11px;
 
                 HorizontalLayout {
-                    height: 68px;
+                    height: 98px;
                     spacing: 14px;
 
                     Rectangle {
-                        width: 68px;
-                        height: 68px;
-                        border-radius: 14px;
-                        background: GxTheme.accent-warm-soft;
+                        width: 96px;
+                        height: 96px;
+                        y: 1px;
+                        border-radius: 16px;
+                        background: GxTheme.surface-elevated;
                         border-width: 1px;
-                        border-color: GxTheme.accent-warm-mid;
+                        border-color: Gx470YtmState.accent-border;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-offset-y: 5px;
+                        drop-shadow-color: GxTheme.shadow-color;
+                        clip: true;
 
-                        Image {
-                            width: 30px;
-                            height: 30px;
+                        if Gx470YtmState.has-artwork: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: Gx470YtmState.artwork;
+                            image-fit: cover;
+                        }
+
+                        if !Gx470YtmState.has-artwork: Image {
+                            width: 34px;
+                            height: 34px;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                             source: @image-url("../../livi-ui/ui/icons/LibraryMusicOutlined.svg");
@@ -268,18 +976,68 @@ export component Gx470YtmView inherits Rectangle {
                         alignment: center;
                         spacing: 3px;
 
-                        if Gx470YtmState.playlist != "": Text {
-                            text: Gx470YtmState.playlist;
-                            color: GxTheme.accent-warm;
-                            font-size: 10px;
-                            font-weight: 600;
-                            letter-spacing: 0.9px;
-                            overflow: elide;
+                        HorizontalLayout {
+                            height: 22px;
+                            spacing: 6px;
+
+                            if Gx470YtmState.playlist != "": Rectangle {
+                                width: min(190px, pl-chip-txt.preferred-width + 14px);
+                                height: 20px;
+                                y: 1px;
+                                border-radius: 10px;
+                                background: GxTheme.chip-bg;
+                                border-width: 1px;
+                                border-color: GxTheme.hairline;
+                                clip: true;
+
+                                pl-chip-txt := Text {
+                                    x: 7px;
+                                    width: parent.width - 14px;
+                                    text: Gx470YtmState.playlist;
+                                    color: GxTheme.accent-warm;
+                                    font-size: 9.5px;
+                                    font-weight: 600;
+                                    letter-spacing: 0.6px;
+                                    vertical-alignment: center;
+                                    height: parent.height;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                width: 66px;
+                                height: 22px;
+                                border-radius: 11px;
+                                background: focus-btn-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                                border-width: 1px;
+                                border-color: GxTheme.hairline;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 4px;
+                                    Image {
+                                        width: 12px;
+                                        height: 12px;
+                                        y: 5px;
+                                        source: @image-url("../../livi-ui/ui/icons/OpenInFull.svg");
+                                        colorize: GxTheme.text-secondary;
+                                    }
+                                    Text {
+                                        text: "Focus";
+                                        color: GxTheme.text-secondary;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                focus-btn-ta := TouchArea { clicked => { Gx470YtmState.driving-focus = true; } }
+                            }
                         }
+
                         Text {
                             text: Gx470YtmState.title != "" ? Gx470YtmState.title : "YouTube Music";
                             color: GxTheme.text-primary;
-                            font-size: 17px;
+                            font-size: 18px;
                             font-weight: 600;
                             overflow: elide;
                         }
@@ -287,19 +1045,76 @@ export component Gx470YtmView inherits Rectangle {
                             text: Gx470YtmState.artist != "" ? Gx470YtmState.artist : "Select playlist or track";
                             color: GxTheme.text-secondary;
                             font-size: 13px;
+                            font-weight: 500;
                             overflow: elide;
+                        }
+                        if Gx470YtmState.album != "": Text {
+                            text: Gx470YtmState.album;
+                            color: GxTheme.text-muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+
+                    // Compact Right Utility Actions: Like + Start Radio
+                    VerticalLayout {
+                        width: 38px;
+                        alignment: center;
+                        spacing: 8px;
+
+                        Rectangle {
+                            width: 38px;
+                            height: 38px;
+                            border-radius: 12px;
+                            background: like-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.liked ? GxTheme.danger-soft : GxTheme.chip-bg);
+                            border-width: 1px;
+                            border-color: Gx470YtmState.liked ? GxTheme.danger-border : GxTheme.hairline;
+
+                            Path {
+                                width: 17px;
+                                height: 17px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z";
+                                fill: Gx470YtmState.liked ? GxTheme.accent-rec : transparent;
+                                stroke: Gx470YtmState.liked ? GxTheme.accent-rec : GxTheme.text-secondary;
+                                stroke-width: 1.7px;
+                            }
+                            like-ta := TouchArea { clicked => { Gx470YtmState.toggle-like(); } }
+                        }
+
+                        Rectangle {
+                            width: 38px;
+                            height: 38px;
+                            border-radius: 12px;
+                            background: radio-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                            border-width: 1px;
+                            border-color: GxTheme.hairline;
+
+                            Image {
+                                width: 17px;
+                                height: 17px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../../livi-ui/ui/icons/RadioOutlined.svg");
+                                colorize: GxTheme.accent-warm;
+                            }
+                            radio-ta := TouchArea { clicked => { Gx470YtmState.start-radio(); } }
                         }
                     }
                 }
 
                 // Scrubber + Clocks
                 VerticalLayout {
-                    spacing: 4px;
+                    spacing: 3px;
 
                     Rectangle {
-                        height: 14px;
+                        height: 20px;
+
                         Rectangle {
-                            y: 5px;
+                            y: 8px;
                             height: 4px;
                             border-radius: 2px;
                             background: GxTheme.track-bg;
@@ -312,6 +1127,18 @@ export component Gx470YtmView inherits Rectangle {
                                 height: parent.height;
                                 background: GxTheme.accent-warm;
                             }
+                        }
+
+                        Rectangle {
+                            x: clamp(parent.width * root.shown-progress - self.width / 2, 0px, max(0px, parent.width - self.width));
+                            y: (parent.height - self.height) / 2;
+                            width: root.dragging ? 14px : 10px;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: GxTheme.accent-warm;
+                            border-width: 1.5px;
+                            border-color: GxTheme.on-primary;
+                            animate width { duration: 100ms; }
                         }
 
                         TouchArea {
@@ -350,16 +1177,35 @@ export component Gx470YtmView inherits Rectangle {
                     }
                 }
 
-                // Transport Controls
+                // 5-Button Pro Transport Bar: Shuffle | Prev | Play/Pause | Next | Repeat
                 HorizontalLayout {
-                    height: 46px;
+                    height: 48px;
                     alignment: center;
-                    spacing: 28px;
+                    spacing: 18px;
 
                     Rectangle {
-                        width: 44px;
+                        width: 40px;
+                        height: 40px;
+                        y: 4px;
+                        border-radius: 12px;
+                        background: shuf-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.shuffle ? GxTheme.accent-warm-soft : GxTheme.chip-bg);
+                        border-width: 1px;
+                        border-color: Gx470YtmState.shuffle ? GxTheme.accent-warm-mid : GxTheme.hairline;
+                        Image {
+                            width: 18px;
+                            height: 18px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../../livi-ui/ui/icons/Shuffle.svg");
+                            colorize: Gx470YtmState.shuffle ? GxTheme.accent-warm : GxTheme.text-secondary;
+                        }
+                        shuf-ta := TouchArea { clicked => { Gx470YtmState.toggle-shuffle(); } }
+                    }
+
+                    Rectangle {
+                        width: 46px;
                         height: 44px;
-                        y: 1px;
+                        y: 2px;
                         border-radius: 13px;
                         background: prev-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
                         border-width: 1px;
@@ -376,9 +1222,9 @@ export component Gx470YtmView inherits Rectangle {
                     }
 
                     Rectangle {
-                        width: 52px;
-                        height: 46px;
-                        border-radius: 14px;
+                        width: 58px;
+                        height: 48px;
+                        border-radius: 15px;
                         background: pp-ta.pressed ? GxTheme.primary-pressed : GxTheme.text-primary;
                         Image {
                             width: 24px;
@@ -394,9 +1240,9 @@ export component Gx470YtmView inherits Rectangle {
                     }
 
                     Rectangle {
-                        width: 44px;
+                        width: 46px;
                         height: 44px;
-                        y: 1px;
+                        y: 2px;
                         border-radius: 13px;
                         background: next-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
                         border-width: 1px;
@@ -411,12 +1257,41 @@ export component Gx470YtmView inherits Rectangle {
                         }
                         next-ta := TouchArea { clicked => { Gx470YtmState.next(); } }
                     }
+
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        y: 4px;
+                        border-radius: 12px;
+                        background: rep-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.repeat-mode > 0 ? GxTheme.accent-warm-soft : GxTheme.chip-bg);
+                        border-width: 1px;
+                        border-color: Gx470YtmState.repeat-mode > 0 ? GxTheme.accent-warm-mid : GxTheme.hairline;
+                        Image {
+                            width: 18px;
+                            height: 18px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: Gx470YtmState.repeat-mode == 2
+                                ? @image-url("../../livi-ui/ui/icons/RepeatOne.svg")
+                                : @image-url("../../livi-ui/ui/icons/Repeat.svg");
+                            colorize: Gx470YtmState.repeat-mode > 0 ? GxTheme.accent-warm : GxTheme.text-secondary;
+                        }
+                        if Gx470YtmState.repeat-mode == 1: Rectangle {
+                            width: 4px;
+                            height: 4px;
+                            x: (parent.width - self.width) / 2;
+                            y: parent.height - 6px;
+                            border-radius: 2px;
+                            background: GxTheme.accent-warm;
+                        }
+                        rep-ta := TouchArea { clicked => { Gx470YtmState.cycle-repeat(); } }
+                    }
                 }
             }
         }
 
         // Segmented Drawer Switcher: Playlists / Up Next / Search
-        Rectangle {
+        if !Gx470YtmState.driving-focus || root.kb-active: Rectangle {
             height: 40px;
             border-radius: 13px;
             background: GxTheme.surface;
@@ -431,207 +1306,547 @@ export component Gx470YtmView inherits Rectangle {
                     horizontal-stretch: 1;
                     label: "Playlists";
                     selected: Gx470YtmState.drawer-tab == 0;
-                    clicked => { Gx470YtmState.drawer-tab = 0; }
+                    clicked => {
+                        Gx470YtmState.keyboard-open = false;
+                        Gx470YtmState.drawer-tab = 0;
+                    }
                 }
                 DrawerTabButton {
                     horizontal-stretch: 1;
-                    label: "Up Next";
+                    label: Gx470YtmState.queue.length > 0 ? ("Up Next (" + Gx470YtmState.queue.length + ")") : "Up Next";
                     selected: Gx470YtmState.drawer-tab == 1;
-                    clicked => { Gx470YtmState.drawer-tab = 1; }
+                    clicked => {
+                        Gx470YtmState.keyboard-open = false;
+                        Gx470YtmState.drawer-tab = 1;
+                    }
                 }
                 DrawerTabButton {
                     horizontal-stretch: 1;
                     label: "Search";
                     selected: Gx470YtmState.drawer-tab == 2;
-                    clicked => { Gx470YtmState.drawer-tab = 2; }
+                    clicked => {
+                        Gx470YtmState.drawer-tab = 2;
+                        if (Keyboard.available) {
+                            Gx470YtmState.keyboard-open = true;
+                        }
+                    }
                 }
             }
         }
 
         // Drawer Body
-        Rectangle {
+        if !Gx470YtmState.driving-focus || root.kb-active: Rectangle {
             vertical-stretch: 1;
 
-            // Tab 0: 2-Column Playlist Grid
-            if Gx470YtmState.drawer-tab == 0: Flickable {
+            // Tab 0: 2-Column Rich Artwork Playlist Grid + Recently Played
+            if Gx470YtmState.drawer-tab == 0: lib-flick := Flickable {
                 width: parent.width;
                 height: parent.height;
-                content-width: parent.width;
-                content-height: max(parent.height, ceil(Gx470YtmState.playlists.length / 2.0) * 88px);
+                content-width: self.width;
+                content-height: max(parent.height, lib-col.preferred-height);
 
-                for pl[idx] in Gx470YtmState.playlists: Rectangle {
-                    property <int> grid-col: mod(idx, 2);
-                    property <int> grid-row: floor(idx / 2.0);
-                    x: grid-col * ((parent.width - 10px) / 2 + 10px);
-                    y: grid-row * 88px;
-                    width: (parent.width - 10px) / 2;
-                    height: 78px;
-                    border-radius: GxTheme.radius-md;
-                    background: pl-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.playlist == pl.title ? GxTheme.accent-warm-soft : GxTheme.surface);
-                    border-width: 1px;
-                    border-color: Gx470YtmState.playlist == pl.title ? GxTheme.accent-warm-mid : GxTheme.hairline;
-                    clip: true;
+                lib-col := VerticalLayout {
+                    width: lib-flick.width;
+                    spacing: 12px;
 
                     Rectangle {
-                        x: 12px;
-                        y: 0px;
-                        width: parent.width - 24px;
-                        height: 1px;
-                        background: GxTheme.specular;
+                        width: parent.width;
+                        height: max(92px, ceil(Gx470YtmState.playlists.length / 2.0) * 92px);
+
+                        for pl[idx] in Gx470YtmState.playlists: PlaylistCard {
+                            property <int> grid-col: mod(idx, 2);
+                            property <int> grid-row: floor(idx / 2.0);
+                            x: grid-col * ((parent.width - 10px) / 2 + 10px);
+                            y: grid-row * 92px;
+                            width: (parent.width - 10px) / 2;
+                            title: pl.title;
+                            subtitle: pl.subtitle;
+                            artwork: pl.artwork;
+                            has-artwork: pl.has-artwork;
+                            pinned: pl.pinned;
+                            active: Gx470YtmState.playlist == pl.title;
+                            clicked => { Gx470YtmState.play-playlist(pl.id, pl.title, pl.browse-id); }
+                        }
                     }
 
-                    VerticalLayout {
-                        padding: 14px;
-                        alignment: center;
-                        spacing: 4px;
+                    if Gx470YtmState.recent-tracks.length > 0: VerticalLayout {
+                        spacing: 8px;
 
                         Text {
-                            text: pl.title;
-                            color: GxTheme.text-primary;
-                            font-size: 14px;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: pl.subtitle;
+                            text: "RECENTLY PLAYED";
                             color: GxTheme.text-muted;
-                            font-size: 11px;
-                            overflow: elide;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            letter-spacing: 0.9px;
                         }
-                    }
 
-                    pl-ta := TouchArea { clicked => { Gx470YtmState.play-playlist(pl.id); } }
-                }
-            }
-
-            // Tab 1: Up Next Queue
-            if Gx470YtmState.drawer-tab == 1: Flickable {
-                width: parent.width;
-                height: parent.height;
-                content-width: parent.width;
-                content-height: max(parent.height, q-col.preferred-height);
-
-                q-col := VerticalLayout {
-                    width: parent.width;
-                    spacing: 8px;
-
-                    for track[idx] in Gx470YtmState.queue: TrackRow {
-                        title: track.title;
-                        artist: track.artist;
-                        duration: track.duration;
-                        active: idx == Gx470YtmState.active-queue-index;
-                        clicked => { Gx470YtmState.play-queue(idx); }
+                        for rec in Gx470YtmState.recent-tracks: TrackRow {
+                            title: rec.title;
+                            artist: rec.artist;
+                            album: rec.album;
+                            duration: rec.duration;
+                            artwork: rec.artwork;
+                            has-artwork: rec.has-artwork;
+                            liked: rec.liked;
+                            active: Gx470YtmState.video-id != "" && Gx470YtmState.video-id == rec.id;
+                            clicked => { Gx470YtmState.play-recent(rec.id); }
+                        }
                     }
                 }
             }
 
-            // Tab 2: Search Input + Quick Chips + Results
-            if Gx470YtmState.drawer-tab == 2: VerticalLayout {
-                spacing: 10px;
+            // Tab 1: Up Next Queue with Radio Button
+            if Gx470YtmState.drawer-tab == 1: VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                spacing: 8px;
 
                 HorizontalLayout {
-                    height: 42px;
+                    height: 28px;
+                    padding-left: 2px;
+                    padding-right: 2px;
                     spacing: 8px;
 
-                    Rectangle {
+                    Text {
                         horizontal-stretch: 1;
-                        height: 42px;
-                        border-radius: 12px;
-                        background: GxTheme.surface;
-                        border-width: 1px;
-                        border-color: search-input.has-focus ? GxTheme.accent-warm : GxTheme.hairline-strong;
-                        clip: true;
-
-                        if Gx470YtmState.search-query == "": Text {
-                            x: 12px;
-                            width: parent.width - 24px;
-                            height: parent.height;
-                            text: "Search YouTube Music…";
-                            color: GxTheme.text-muted;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                        }
-
-                        search-input := TextInput {
-                            x: 12px;
-                            width: parent.width - 24px;
-                            height: parent.height;
-                            text <=> Gx470YtmState.search-query;
-                            color: GxTheme.text-primary;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                            single-line: true;
-                            accepted => { Gx470YtmState.search(self.text); }
-                        }
+                        text: "UP NEXT · " + Gx470YtmState.queue.length + " TRACKS";
+                        color: GxTheme.text-muted;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        letter-spacing: 0.9px;
+                        vertical-alignment: center;
                     }
 
                     Rectangle {
-                        width: 78px;
-                        height: 42px;
-                        border-radius: 12px;
-                        background: s-btn-ta.pressed ? GxTheme.surface-pressed : GxTheme.accent-warm;
-                        Text {
-                            text: "Search";
-                            color: GxTheme.on-primary;
-                            font-size: 12.5px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        s-btn-ta := TouchArea { clicked => { Gx470YtmState.search(Gx470YtmState.search-query); } }
-                    }
-                }
-
-                HorizontalLayout {
-                    height: 30px;
-                    spacing: 8px;
-
-                    for chip in ["M83", "Kavinsky", "HOME", "Overland"]: Rectangle {
-                        horizontal-stretch: 1;
+                        width: 96px;
                         height: 28px;
                         border-radius: 14px;
-                        background: c-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                        background: upnext-rad-ta.pressed ? GxTheme.surface-pressed : GxTheme.accent-warm-soft;
                         border-width: 1px;
-                        border-color: GxTheme.hairline;
+                        border-color: GxTheme.accent-warm-mid;
 
-                        Text {
-                            text: chip;
-                            color: GxTheme.text-secondary;
-                            font-size: 11px;
-                            font-weight: 500;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 5px;
+                            Image {
+                                width: 13px;
+                                height: 13px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../../livi-ui/ui/icons/RadioOutlined.svg");
+                                colorize: GxTheme.accent-warm;
+                            }
+                            Text {
+                                text: "Start Radio";
+                                color: GxTheme.text-primary;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
                         }
-                        c-ta := TouchArea {
-                            clicked => {
-                                Gx470YtmState.search-query = chip;
-                                Gx470YtmState.search(chip);
+                        upnext-rad-ta := TouchArea { clicked => { Gx470YtmState.start-radio(); } }
+                    }
+                }
+
+                q-flick := Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: max(120px, q-col.preferred-height);
+
+                    q-col := VerticalLayout {
+                        width: q-flick.width;
+                        spacing: 8px;
+
+                        for track[idx] in Gx470YtmState.queue: TrackRow {
+                            title: track.title;
+                            artist: track.artist;
+                            album: track.album;
+                            duration: track.duration;
+                            artwork: track.artwork;
+                            has-artwork: track.has-artwork;
+                            liked: track.liked;
+                            active: idx == Gx470YtmState.active-queue-index;
+                            clicked => { Gx470YtmState.play-queue(idx); }
+                        }
+                    }
+                }
+            }
+
+            // Tab 2: Search Input + Filter/Suggestion Chips + Live Catalog Results
+            if Gx470YtmState.drawer-tab == 2: VerticalLayout {
+                property <bool> tab-kb-open: root.kb-active;
+
+                init => {
+                    if (self.tab-kb-open) {
+                        ytm-search-input.focus();
+                        ytm-search-input.set-selection-offsets(2147483647, 2147483647);
+                    }
+                }
+
+                changed tab-kb-open => {
+                    if (self.tab-kb-open) {
+                        ytm-search-input.focus();
+                        ytm-search-input.set-selection-offsets(2147483647, 2147483647);
+                    } else {
+                        ytm-search-input.clear-focus();
+                    }
+                }
+
+                width: parent.width;
+                height: parent.height;
+                spacing: 8px;
+
+                Rectangle {
+                    height: 44px;
+                    border-radius: 13px;
+                    background: GxTheme.surface;
+                    border-width: 1px;
+                    border-color: ytm-search-input.has-focus || Gx470YtmState.keyboard-open ? GxTheme.accent-warm : GxTheme.hairline-strong;
+                    clip: true;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 8px;
+
+                        Rectangle {
+                            width: 18px;
+                            height: 44px;
+
+                            Path {
+                                width: 16px;
+                                height: 16px;
+                                x: 1px;
+                                y: 14px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: "M 10.5 4 A 6.5 6.5 0 1 0 10.5 17 A 6.5 6.5 0 1 0 10.5 4 M 15.2 15.2 L 20.5 20.5";
+                                stroke: GxTheme.text-secondary;
+                                stroke-width: 1.8px;
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 44px;
+
+                            if Gx470YtmState.search-query == "": Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "Search songs, artists, albums…";
+                                color: GxTheme.text-muted;
+                                font-size: 13.5px;
+                                vertical-alignment: center;
+                            }
+
+                            ytm-search-input := TextInput {
+                                width: parent.width;
+                                height: parent.height;
+                                text <=> Gx470YtmState.search-query;
+                                color: GxTheme.text-primary;
+                                font-size: 13.5px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                edited => {
+                                    Gx470YtmState.search-edited(self.text);
+                                }
+                                accepted => {
+                                    Gx470YtmState.keyboard-open = false;
+                                    Gx470YtmState.search-submit(self.text);
+                                }
+                                changed has-focus => {
+                                    if (self.has-focus && Keyboard.available && !Gx470YtmState.keyboard-open) {
+                                        Gx470YtmState.keyboard-open = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if Keyboard.available: Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            y: 6px;
+                            border-radius: 10px;
+                            background: kb-btn-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.keyboard-open ? GxTheme.accent-warm-soft : GxTheme.chip-bg);
+                            border-width: Gx470YtmState.keyboard-open ? 1px : 0px;
+                            border-color: GxTheme.accent-warm-mid;
+
+                            Image {
+                                width: 16px;
+                                height: 16px;
+                                x: 8px;
+                                y: 8px;
+                                source: @image-url("../../livi-ui/ui/icons/KeyboardOutlined.svg");
+                                colorize: Gx470YtmState.keyboard-open ? GxTheme.accent-warm : GxTheme.text-secondary;
+                            }
+                            kb-btn-ta := TouchArea {
+                                clicked => {
+                                    Gx470YtmState.keyboard-open = !Gx470YtmState.keyboard-open;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            y: 6px;
+                            border-radius: 10px;
+                            background: mic-btn-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.voice-listening ? GxTheme.cool-soft : GxTheme.chip-bg);
+                            border-width: Gx470YtmState.voice-listening ? 1px : 0px;
+                            border-color: GxTheme.accent-cool-fg;
+
+                            Image {
+                                width: 16px;
+                                height: 16px;
+                                x: 8px;
+                                y: 8px;
+                                source: @image-url("../../livi-ui/ui/icons/MicNoneOutlined.svg");
+                                colorize: Gx470YtmState.voice-listening ? GxTheme.accent-cool-fg : GxTheme.text-secondary;
+                            }
+                            mic-btn-ta := TouchArea {
+                                clicked => {
+                                    Gx470YtmState.voice-search();
+                                }
+                            }
+                        }
+
+                        if Gx470YtmState.search-query != "": Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            y: 6px;
+                            border-radius: 10px;
+                            background: clr-btn-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+
+                            Image {
+                                width: 15px;
+                                height: 15px;
+                                x: 8.5px;
+                                y: 8.5px;
+                                source: @image-url("../../livi-ui/ui/icons/Close.svg");
+                                colorize: GxTheme.text-secondary;
+                            }
+                            clr-btn-ta := TouchArea {
+                                clicked => {
+                                    Gx470YtmState.search-query = "";
+                                    Gx470YtmState.clear-search();
+                                }
                             }
                         }
                     }
                 }
 
-                Flickable {
+                // Filter Toggle (Songs / Playlists) + Suggestions / Quick Chips
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 6px;
+
+                    Rectangle {
+                        width: 62px;
+                        height: 28px;
+                        y: 1px;
+                        border-radius: 14px;
+                        background: flt0-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.search-filter == 0 ? GxTheme.accent-warm : GxTheme.surface);
+                        border-width: 1px;
+                        border-color: Gx470YtmState.search-filter == 0 ? GxTheme.accent-warm : GxTheme.hairline;
+
+                        Text {
+                            text: "Songs";
+                            color: Gx470YtmState.search-filter == 0 ? GxTheme.on-primary : GxTheme.text-secondary;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        flt0-ta := TouchArea { clicked => { Gx470YtmState.set-search-filter(0); } }
+                    }
+
+                    Rectangle {
+                        width: 72px;
+                        height: 28px;
+                        y: 1px;
+                        border-radius: 14px;
+                        background: flt1-ta.pressed ? GxTheme.surface-pressed : (Gx470YtmState.search-filter == 1 ? GxTheme.accent-warm : GxTheme.surface);
+                        border-width: 1px;
+                        border-color: Gx470YtmState.search-filter == 1 ? GxTheme.accent-warm : GxTheme.hairline;
+
+                        Text {
+                            text: "Playlists";
+                            color: Gx470YtmState.search-filter == 1 ? GxTheme.on-primary : GxTheme.text-secondary;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        flt1-ta := TouchArea { clicked => { Gx470YtmState.set-search-filter(1); } }
+                    }
+
+                    Flickable {
+                        horizontal-stretch: 1;
+                        height: 30px;
+                        content-width: max(self.width, sug-row.preferred-width);
+                        content-height: 30px;
+
+                        sug-row := HorizontalLayout {
+                            height: 30px;
+                            spacing: 6px;
+
+                            if Gx470YtmState.search-suggestions.length > 0: HorizontalLayout {
+                                spacing: 6px;
+                                for sug in Gx470YtmState.search-suggestions: Rectangle {
+                                    width: s-txt.preferred-width + 20px;
+                                    height: 28px;
+                                    y: 1px;
+                                    border-radius: 14px;
+                                    background: s-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                                    border-width: 1px;
+                                    border-color: GxTheme.hairline;
+
+                                    s-txt := Text {
+                                        x: 10px;
+                                        height: parent.height;
+                                        text: sug;
+                                        color: GxTheme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                    s-ta := TouchArea {
+                                        clicked => {
+                                            Gx470YtmState.search-query = sug;
+                                            Gx470YtmState.keyboard-open = false;
+                                            Gx470YtmState.search-submit(sug);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if Gx470YtmState.search-suggestions.length == 0 && Gx470YtmState.recent-searches.length > 0: HorizontalLayout {
+                                spacing: 6px;
+                                for chip in Gx470YtmState.recent-searches: Rectangle {
+                                    width: rec-txt.preferred-width + 20px;
+                                    height: 28px;
+                                    y: 1px;
+                                    border-radius: 14px;
+                                    background: rec-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                                    border-width: 1px;
+                                    border-color: GxTheme.hairline;
+
+                                    rec-txt := Text {
+                                        x: 10px;
+                                        height: parent.height;
+                                        text: chip;
+                                        color: GxTheme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                    rec-ta := TouchArea {
+                                        clicked => {
+                                            Gx470YtmState.search-query = chip;
+                                            Gx470YtmState.keyboard-open = false;
+                                            Gx470YtmState.search-submit(chip);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if Gx470YtmState.search-suggestions.length == 0 && Gx470YtmState.recent-searches.length == 0: HorizontalLayout {
+                                spacing: 6px;
+                                for chip in ["Synthwave", "Khruangbin", "Tame Impala", "Lo-Fi"]: Rectangle {
+                                    width: q-txt.preferred-width + 20px;
+                                    height: 28px;
+                                    y: 1px;
+                                    border-radius: 14px;
+                                    background: q-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                                    border-width: 1px;
+                                    border-color: GxTheme.hairline;
+
+                                    q-txt := Text {
+                                        x: 10px;
+                                        height: parent.height;
+                                        text: chip;
+                                        color: GxTheme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                    }
+                                    q-ta := TouchArea {
+                                        clicked => {
+                                            Gx470YtmState.search-query = chip;
+                                            Gx470YtmState.keyboard-open = false;
+                                            Gx470YtmState.search-submit(chip);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Live Search Results (Songs or Playlists)
+                sr-flick := Flickable {
                     vertical-stretch: 1;
-                    content-width: parent.width;
-                    content-height: max(120px, sr-col.preferred-height);
+                    content-width: self.width;
+                    content-height: max(100px, sr-col.preferred-height);
 
                     sr-col := VerticalLayout {
-                        width: parent.width;
+                        width: sr-flick.width;
                         spacing: 8px;
 
-                        if Gx470YtmState.search-results.length == 0: Text {
-                            text: "Tap Search or a quick filter to browse tracks";
+                        if Gx470YtmState.search-loading: Text {
+                            text: "Searching YouTube Music…";
+                            color: GxTheme.accent-warm;
+                            font-size: 12px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                        }
+
+                        if !Gx470YtmState.search-loading
+                            && ((Gx470YtmState.search-filter == 0 && Gx470YtmState.search-results.length == 0)
+                                || (Gx470YtmState.search-filter == 1 && Gx470YtmState.search-playlists.length == 0)): Text {
+                            text: Gx470YtmState.search-query == ""
+                                ? "Type to search live YouTube Music tracks & playlists"
+                                : "No results for \"" + Gx470YtmState.search-query + "\"";
                             color: GxTheme.text-muted;
                             font-size: 12px;
                             horizontal-alignment: center;
                         }
 
-                        for res in Gx470YtmState.search-results: TrackRow {
-                            title: res.title;
-                            artist: res.artist;
-                            duration: res.duration;
-                            clicked => { Gx470YtmState.play-search(res.id); }
+                        if Gx470YtmState.search-filter == 0: VerticalLayout {
+                            spacing: 8px;
+                            for res in Gx470YtmState.search-results: TrackRow {
+                                title: res.title;
+                                artist: res.artist;
+                                album: res.album;
+                                duration: res.duration;
+                                artwork: res.artwork;
+                                has-artwork: res.has-artwork;
+                                liked: res.liked;
+                                active: Gx470YtmState.video-id != "" && Gx470YtmState.video-id == res.id;
+                                clicked => {
+                                    Gx470YtmState.keyboard-open = false;
+                                    Gx470YtmState.play-search(res.id);
+                                }
+                            }
+                        }
+
+                        if Gx470YtmState.search-filter == 1: VerticalLayout {
+                            spacing: 8px;
+                            for pl in Gx470YtmState.search-playlists: PlaylistCard {
+                                title: pl.title;
+                                subtitle: pl.subtitle;
+                                artwork: pl.artwork;
+                                has-artwork: pl.has-artwork;
+                                pinned: pl.pinned;
+                                show-pin-button: true;
+                                active: Gx470YtmState.playlist == pl.title;
+                                clicked => {
+                                    Gx470YtmState.keyboard-open = false;
+                                    Gx470YtmState.play-playlist(pl.id, pl.title, pl.browse-id);
+                                }
+                                pin-clicked => {
+                                    Gx470YtmState.toggle-pin-playlist(pl.id, pl.title, pl.subtitle, pl.browse-id);
+                                }
+                            }
                         }
                     }
                 }

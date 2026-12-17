@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,11 +19,14 @@ use gx470_runtime::map_state::{
 use gx470_runtime::places::{PlacesStore, SavedPlace};
 use gx470_runtime::routing::{RouteIndex, compute_route_progress, compute_route_progress_indexed};
 use gx470_runtime::tiles::{TileCache, lat_lon_to_world, world_to_lat_lon};
-use gx470_runtime::ytm::{YtmCommand, YtmSnapshot};
+use gx470_runtime::ytm::{YtmCommand, YtmSearchFilter, YtmSnapshot};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, Timer, TimerMode, VecModel};
+use slint::{
+    Color, ComponentHandle, LogicalPosition, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, Timer, TimerMode, VecModel,
+};
 use tiny_skia::Pixmap;
 
 use crate::map_renderer::{
@@ -31,7 +35,7 @@ use crate::map_renderer::{
 use crate::{
     AppWindow, Gx470MapState, Gx470State, Gx470YtmState, GxTheme, Keyboard, KeyboardMode,
     MapAltRouteItem, MapLaneItem, MapSavedPlaceItem, MapSearchItem, MapStepItem,
-    MapWaypointItem, Page, YtmPlaylistItem, YtmTrackItem, clock,
+    MapWaypointItem, YtmPlaylistItem, YtmTrackItem, clock,
 };
 
 static RUNTIME_HANDLE: OnceLock<Mutex<Option<RuntimeHandle>>> = OnceLock::new();
@@ -71,6 +75,36 @@ thread_local! {
     static MAP_STATE: RefCell<Option<MapRendererState>> = const { RefCell::new(None) };
     static MAP_TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
     static PREVIEW_TIMER: RefCell<Option<Timer>> = const { RefCell::new(None) };
+    static YTM_ART_CACHE: RefCell<HashMap<String, (slint::Image, [u8; 3])>> =
+        RefCell::new(HashMap::new());
+    static YTM_LAST_SNAPSHOT: RefCell<Option<YtmSnapshot>> = const { RefCell::new(None) };
+}
+
+fn dispatch_char_key(ui: &AppWindow, ch: SharedString) {
+    let win = ui.window();
+    win.dispatch_event(WindowEvent::KeyPressed { text: ch.clone() });
+    win.dispatch_event(WindowEvent::KeyReleased { text: ch });
+}
+
+fn cached_ytm_art(url: &str) -> (slint::Image, bool, Option<[u8; 3]>) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return (slint::Image::default(), false, None);
+    }
+    YTM_ART_CACHE.with_borrow(|cache| {
+        if let Some((img, accent)) = cache.get(trimmed) {
+            (img.clone(), true, Some(*accent))
+        } else {
+            (slint::Image::default(), false, None)
+        }
+    })
+}
+
+pub fn refresh_ytm_theme(ui: &AppWindow) {
+    let last = YTM_LAST_SNAPSHOT.with_borrow(|slot| slot.clone());
+    if let Some(snap) = last {
+        sync_ytm_to_slint(ui, &snap);
+    }
 }
 
 fn map_web_key_text(key: &str) -> Option<slint::SharedString> {
@@ -167,9 +201,6 @@ pub fn notify_theme(dark: bool) {
 /// Routes GX 470 steering wheel media keys to YouTube Music when YTM is active.
 /// Returns `true` if handled so LIVI core does not double-trigger CarPlay/AUX media.
 pub fn handle_steering_key(key: SteeringKey) -> bool {
-    if !YTM_ACTIVE.load(Ordering::Relaxed) {
-        return false;
-    }
     let handle = {
         let Ok(guard) = runtime_slot().lock() else {
             return false;
@@ -179,6 +210,13 @@ pub fn handle_steering_key(key: SteeringKey) -> bool {
     let Some(handle) = handle else {
         return false;
     };
+    if matches!(key, SteeringKey::Voice) {
+        handle.start_voice_listening();
+        return true;
+    }
+    if !YTM_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
     let snap = handle.snapshot_ytm();
     if !snap.connected && !snap.now_playing.playing {
         return false;
@@ -186,7 +224,6 @@ pub fn handle_steering_key(key: SteeringKey) -> bool {
     let cmd = match key {
         SteeringKey::SeekUp => YtmCommand::Next,
         SteeringKey::SeekDown => YtmCommand::Prev,
-        SteeringKey::Voice => YtmCommand::PlayPause,
         _ => return false,
     };
     handle.send_ytm_command(cmd);
@@ -483,13 +520,44 @@ fn sync_dropped_pin_to_slint(ui: &AppWindow, pin: Option<&DroppedPin>, store: &P
 }
 
 fn sync_ytm_to_slint(ui: &AppWindow, snap: &YtmSnapshot) {
+    YTM_LAST_SNAPSHOT.with_borrow_mut(|slot| {
+        *slot = Some(snap.clone());
+    });
+
     let g = ui.global::<Gx470YtmState>();
+    let dark = ui.global::<GxTheme>().get_dark();
     g.set_connected(snap.connected);
+    g.set_video_id(snap.now_playing.video_id.clone().into());
     g.set_title(snap.now_playing.title.clone().into());
     g.set_artist(snap.now_playing.artist.clone().into());
     g.set_album(snap.now_playing.album.clone().into());
     g.set_playlist(snap.now_playing.playlist.clone().into());
     g.set_playing(snap.now_playing.playing);
+    g.set_liked(snap.now_playing.liked);
+    g.set_shuffle(snap.now_playing.shuffle);
+    g.set_repeat_mode(snap.now_playing.repeat_mode.as_i32());
+    g.set_source_label(snap.source_label.clone().into());
+    g.set_search_loading(snap.search_loading);
+    g.set_search_filter(snap.search_filter.as_i32());
+    g.set_signed_in(snap.signed_in);
+    g.set_account_name(snap.account_name.clone().into());
+    g.set_auth_in_progress(snap.auth_in_progress);
+    g.set_auth_status(snap.auth_status.clone().into());
+    g.set_has_saved_profile(snap.has_saved_profile);
+
+    let (hero_img, hero_has_art, art_accent) = cached_ytm_art(&snap.now_playing.artwork_url);
+    g.set_artwork(hero_img);
+    g.set_has_artwork(hero_has_art);
+    let accent = art_accent.unwrap_or(snap.now_playing.accent_rgb);
+    let glow_alpha = if dark { 68 } else { 42 };
+    let border_alpha = if dark { 115 } else { 85 };
+    g.set_accent_glow(Color::from_argb_u8(glow_alpha, accent[0], accent[1], accent[2]));
+    g.set_accent_border(Color::from_argb_u8(
+        border_alpha,
+        accent[0],
+        accent[1],
+        accent[2],
+    ));
 
     let dur = snap.now_playing.duration_sec;
     let elapsed = snap.now_playing.elapsed_sec.min(dur.max(snap.now_playing.elapsed_sec));
@@ -504,40 +572,70 @@ fn sync_ytm_to_slint(ui: &AppWindow, snap: &YtmSnapshot) {
     g.set_remaining_text(format!("-{}", YtmSnapshot::format_clock(rem)).into());
     g.set_active_queue_index(i32::try_from(snap.active_queue_index).unwrap_or(0));
 
-    let playlists: Vec<YtmPlaylistItem> = snap
-        .playlists
-        .iter()
-        .map(|p| YtmPlaylistItem {
-            id: p.id.clone().into(),
-            title: p.title.clone().into(),
-            subtitle: p.subtitle.clone().into(),
-        })
-        .collect();
-    g.set_playlists(ModelRc::from(Rc::new(VecModel::from(playlists))));
+    let map_playlists = |items: &[gx470_runtime::ytm::YtmPlaylist]| -> Vec<YtmPlaylistItem> {
+        items
+            .iter()
+            .map(|p| {
+                let (artwork, has_artwork, _) = cached_ytm_art(&p.artwork_url);
+                YtmPlaylistItem {
+                    id: p.id.clone().into(),
+                    browse_id: p.browse_id.clone().into(),
+                    title: p.title.clone().into(),
+                    subtitle: p.subtitle.clone().into(),
+                    artwork,
+                    has_artwork,
+                    pinned: p.pinned,
+                }
+            })
+            .collect()
+    };
 
-    let queue: Vec<YtmTrackItem> = snap
-        .queue
-        .iter()
-        .map(|t| YtmTrackItem {
-            id: t.id.clone().into(),
-            title: t.title.clone().into(),
-            artist: t.artist.clone().into(),
-            duration: t.duration.clone().into(),
-        })
-        .collect();
-    g.set_queue(ModelRc::from(Rc::new(VecModel::from(queue))));
+    let map_tracks = |items: &[gx470_runtime::ytm::YtmTrack]| -> Vec<YtmTrackItem> {
+        items
+            .iter()
+            .map(|t| {
+                let (artwork, has_artwork, _) = cached_ytm_art(&t.artwork_url);
+                YtmTrackItem {
+                    id: t.id.clone().into(),
+                    title: t.title.clone().into(),
+                    artist: t.artist.clone().into(),
+                    album: t.album.clone().into(),
+                    duration: t.duration.clone().into(),
+                    artwork,
+                    has_artwork,
+                    liked: t.liked,
+                }
+            })
+            .collect()
+    };
 
-    let search_results: Vec<YtmTrackItem> = snap
-        .search_results
+    g.set_playlists(ModelRc::from(Rc::new(VecModel::from(map_playlists(
+        &snap.playlists,
+    )))));
+    g.set_queue(ModelRc::from(Rc::new(VecModel::from(map_tracks(
+        &snap.queue,
+    )))));
+    g.set_search_results(ModelRc::from(Rc::new(VecModel::from(map_tracks(
+        &snap.search_results,
+    )))));
+    g.set_search_playlists(ModelRc::from(Rc::new(VecModel::from(map_playlists(
+        &snap.search_playlists,
+    )))));
+    let suggestions: Vec<SharedString> = snap
+        .search_suggestions
         .iter()
-        .map(|t| YtmTrackItem {
-            id: t.id.clone().into(),
-            title: t.title.clone().into(),
-            artist: t.artist.clone().into(),
-            duration: t.duration.clone().into(),
-        })
+        .map(|s| s.clone().into())
         .collect();
-    g.set_search_results(ModelRc::from(Rc::new(VecModel::from(search_results))));
+    g.set_search_suggestions(ModelRc::from(Rc::new(VecModel::from(suggestions))));
+    g.set_recent_tracks(ModelRc::from(Rc::new(VecModel::from(map_tracks(
+        &snap.recent_tracks,
+    )))));
+    let recent_searches: Vec<SharedString> = snap
+        .recent_searches
+        .iter()
+        .map(|s| s.clone().into())
+        .collect();
+    g.set_recent_searches(ModelRc::from(Rc::new(VecModel::from(recent_searches))));
 }
 
 fn build_saved_markers(store: &PlacesStore) -> Vec<SavedMapMarker> {
@@ -987,6 +1085,31 @@ fn apply_runtime_event(ui: &AppWindow, ev: RuntimeUiEvent) {
             });
         }
         RuntimeUiEvent::YtmUpdated(snap) => sync_ytm_to_slint(ui, &snap),
+        RuntimeUiEvent::YtmArtworkReady {
+            url,
+            width,
+            height,
+            rgba,
+            accent_rgb,
+        } => {
+            if width > 0
+                && height > 0
+                && rgba.len() == (width as usize) * (height as usize) * 4
+            {
+                let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, width, height);
+                let img = slint::Image::from_rgba8(buf);
+                YTM_ART_CACHE.with_borrow_mut(|cache| {
+                    if cache.len() >= 96 && !cache.contains_key(&url) {
+                        cache.clear();
+                    }
+                    cache.insert(url, (img, accent_rgb));
+                });
+                let last = YTM_LAST_SNAPSHOT.with_borrow(|slot| slot.clone());
+                if let Some(snap) = last {
+                    sync_ytm_to_slint(ui, &snap);
+                }
+            }
+        }
         RuntimeUiEvent::VoiceModeChanged(mode) => {
             ui.global::<Gx470MapState>()
                 .set_voice_mode(mode.as_str().into());
@@ -1005,9 +1128,13 @@ fn apply_runtime_event(ui: &AppWindow, ev: RuntimeUiEvent) {
             });
         }
         RuntimeUiEvent::VoiceListeningChanged { listening, status } => {
+            let status_s: SharedString = status.into();
             let g = ui.global::<Gx470MapState>();
             g.set_voice_listening(listening);
-            g.set_voice_status(status.into());
+            g.set_voice_status(status_s.clone());
+            let yg = ui.global::<Gx470YtmState>();
+            yg.set_voice_listening(listening);
+            yg.set_voice_status(status_s);
         }
     }
 }
@@ -1033,6 +1160,16 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
         && !path.is_empty()
     {
         cfg.places_path = PathBuf::from(path);
+    }
+    if let Ok(path) = std::env::var("GX470_YTM_STORE_PATH")
+        && !path.is_empty()
+    {
+        cfg.ytm_store_path = PathBuf::from(path);
+    }
+    if let Ok(path) = std::env::var("GX470_CHROMIUM_PROFILE")
+        && !path.is_empty()
+    {
+        cfg.chromium_profile_dir = PathBuf::from(path);
     }
     if let Ok(addr) = std::env::var("GX470_GPSD_ADDR")
         && !addr.is_empty()
@@ -1542,9 +1679,7 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
         let weak = ui.as_weak();
         map_st.on_type_char(move |ch| {
             if let Some(ui) = weak.upgrade() {
-                let win = ui.window();
-                win.dispatch_event(WindowEvent::KeyPressed { text: ch.clone() });
-                win.dispatch_event(WindowEvent::KeyReleased { text: ch });
+                dispatch_char_key(&ui, ch);
             }
         });
     }
@@ -1995,9 +2130,42 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
     }
     {
         let h = handle.clone();
-        ytm_st.on_play_playlist(move |id| {
+        ytm_st.on_toggle_shuffle(move || {
             set_ytm_active(true);
-            h.send_ytm_command(YtmCommand::PlayPlaylist { id: id.to_string() });
+            h.send_ytm_command(YtmCommand::ToggleShuffle);
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_cycle_repeat(move || {
+            set_ytm_active(true);
+            h.send_ytm_command(YtmCommand::CycleRepeat);
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_toggle_like(move || {
+            set_ytm_active(true);
+            h.send_ytm_command(YtmCommand::ToggleLike);
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        ytm_st.on_start_radio(move || {
+            set_ytm_active(true);
+            let vid = weak
+                .upgrade()
+                .map(|ui| ui.global::<Gx470YtmState>().get_video_id().to_string())
+                .unwrap_or_default();
+            h.ytm_start_radio(vid);
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_play_playlist(move |id, title, browse_id| {
+            set_ytm_active(true);
+            h.ytm_open_playlist(id.to_string(), title.to_string(), browse_id.to_string());
         });
     }
     {
@@ -2011,27 +2179,82 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
     }
     {
         let h = handle.clone();
-        ytm_st.on_search(move |query| {
+        ytm_st.on_search_edited(move |query| {
             set_ytm_active(true);
-            h.send_ytm_command(YtmCommand::Search {
-                query: query.to_string(),
-            });
+            h.ytm_search_debounced(query.to_string(), 280);
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_search_submit(move |query| {
+            set_ytm_active(true);
+            h.ytm_search_debounced(query.to_string(), 0);
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_clear_search(move || {
+            h.ytm_clear_search();
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_set_search_filter(move |filter| {
+            set_ytm_active(true);
+            h.ytm_set_search_filter(YtmSearchFilter::from_i32(filter));
         });
     }
     {
         let h = handle.clone();
         ytm_st.on_play_search(move |id| {
             set_ytm_active(true);
-            h.send_ytm_command(YtmCommand::PlayTrack { id: id.to_string() });
+            h.ytm_play_track_by_id(id.to_string());
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_toggle_pin_playlist(move |id, title, subtitle, browse_id| {
+            set_ytm_active(true);
+            h.ytm_toggle_pin_playlist(
+                id.to_string(),
+                title.to_string(),
+                subtitle.to_string(),
+                browse_id.to_string(),
+            );
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_play_recent(move |id| {
+            set_ytm_active(true);
+            h.ytm_play_recent(id.to_string());
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        ytm_st.on_voice_search(move || {
+            let mut turn_on = true;
+            if let Some(ui) = weak.upgrade() {
+                let yg = ui.global::<Gx470YtmState>();
+                turn_on = !yg.get_voice_listening();
+                if turn_on {
+                    yg.set_keyboard_open(false);
+                    ui.global::<Keyboard>().invoke_close();
+                }
+            }
+            if turn_on {
+                h.start_voice_listening();
+            } else {
+                h.cancel_voice_listening();
+            }
         });
     }
     {
         let weak = ui.as_weak();
-        ytm_st.on_switch_to_bt(move || {
-            set_ytm_active(false);
+        ytm_st.on_type_char(move |ch| {
             if let Some(ui) = weak.upgrade() {
-                ui.global::<Gx470YtmState>().set_active(false);
-                crate::choose(&ui, Page::Media);
+                dispatch_char_key(&ui, ch);
             }
         });
     }
@@ -2040,9 +2263,54 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
         ytm_st.on_set_active(move |on| {
             set_ytm_active(on);
             if let Some(ui) = weak.upgrade() {
-                ui.global::<Gx470YtmState>().set_active(on);
+                let g = ui.global::<Gx470YtmState>();
+                if !on {
+                    g.set_keyboard_open(false);
+                }
+                g.set_active(on);
             }
         });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_start_sign_in(move || {
+            h.ytm_start_sign_in();
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_connect_saved_session(move || {
+            h.ytm_connect_saved_session();
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_cancel_sign_in(move || {
+            h.ytm_cancel_sign_in();
+        });
+    }
+    {
+        let h = handle.clone();
+        ytm_st.on_sign_out(move || {
+            h.ytm_sign_out(false);
+        });
+    }
+
+    match std::env::var("GX470_YTM_DEMO").ok().as_deref() {
+        Some("upnext") => {
+            ytm_st.set_drawer_tab(1);
+        }
+        Some("driving") => {
+            ytm_st.set_driving_focus(true);
+        }
+        Some("search-kb") => {
+            ytm_st.set_drawer_tab(2);
+            ytm_st.set_search_query("M83".into());
+            ytm_st.set_keyboard_open(true);
+            ui.global::<Keyboard>().invoke_open(KeyboardMode::Text);
+            handle.ytm_search_debounced("M83".to_string(), 0);
+        }
+        _ => {}
     }
 
     // Live interactive browser preview mirror (`/preview` on :18470)

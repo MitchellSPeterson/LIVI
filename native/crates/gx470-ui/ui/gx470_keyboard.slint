@@ -147,6 +147,7 @@ component GxQuickDigitCap inherits Rectangle {
 export component GxKeyboardPanel inherits Rectangle {
     in property <length> viewport-height: 800px;
     in property <bool> has-query: false;
+    in property <bool> embedded: false;
     callback type-char(string);
     callback clear-clicked();
     callback dismiss-clicked();
@@ -160,18 +161,18 @@ export component GxKeyboardPanel inherits Rectangle {
         && Keyboard.rows[0].keys[0].label != "1";
 
     height: kb-col.preferred-height;
-    border-radius: 20px;
-    background: GxTheme.floating-bg;
-    border-width: 1px;
-    border-color: GxTheme.hairline-strong;
-    drop-shadow-blur: 10px;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-color: GxTheme.shadow-color;
-    clip: true;
+    border-radius: root.embedded ? 0px : 20px;
+    background: root.embedded ? transparent : GxTheme.floating-bg;
+    border-width: root.embedded ? 0px : 1px;
+    border-color: root.embedded ? transparent : GxTheme.hairline-strong;
+    drop-shadow-blur: root.embedded ? 0px : 10px;
+    drop-shadow-offset-y: root.embedded ? 0px : 4px;
+    drop-shadow-color: root.embedded ? transparent : GxTheme.shadow-color;
+    clip: !root.embedded;
 
     TouchArea {}
 
-    Rectangle {
+    if !root.embedded: Rectangle {
         x: 16px;
         y: 0px;
         width: parent.width - 32px;

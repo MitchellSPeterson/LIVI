@@ -1,0 +1,367 @@
+// SPDX-FileCopyrightText: 2025-2026 Lasse Heitgres & Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { GxTheme } from "theme.slint";
+import { Gx470State } from "gx470_state.slint";
+import { Gx470YtmState } from "gx470_ytm.slint";
+import { SettingsView, SettingsState, ScreenKind } from "../../livi-ui/ui/settings/view.slint";
+
+export component Gx470SettingsView inherits Rectangle {
+    background: GxTheme.bg;
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        spacing: 0px;
+
+        if SettingsState.kind == ScreenKind.list && !SettingsState.can-back: Rectangle {
+            height: acct-wrap.preferred-height;
+
+            acct-wrap := VerticalLayout {
+                width: parent.width;
+                padding-left: 18px;
+                padding-right: 18px;
+                padding-top: 10px;
+                padding-bottom: 4px;
+
+                ytm-acct-card := Rectangle {
+                    property <bool> parked: Gx470State.gear-label == "P" || Gx470State.gear-label == "";
+                    height: card-col.preferred-height;
+                    border-radius: 18px;
+                    background: GxTheme.surface;
+                    border-width: 1px;
+                    border-color: GxTheme.hairline-strong;
+                    clip: true;
+
+                    Rectangle {
+                        x: 16px;
+                        y: 0px;
+                        width: parent.width - 32px;
+                        height: 1px;
+                        background: GxTheme.specular;
+                    }
+
+                    card-col := VerticalLayout {
+                        width: parent.width;
+                        padding: 16px;
+                        spacing: 12px;
+
+                        // Header row + status badge
+                        HorizontalLayout {
+                            height: 38px;
+                            spacing: 12px;
+
+                            Rectangle {
+                                width: 38px;
+                                height: 38px;
+                                border-radius: 12px;
+                                background: Gx470YtmState.signed-in ? GxTheme.ok-soft : GxTheme.accent-warm-soft;
+                                border-width: 1px;
+                                border-color: Gx470YtmState.signed-in ? GxTheme.ok-border : GxTheme.accent-warm-mid;
+
+                                Image {
+                                    width: 18px;
+                                    height: 18px;
+                                    x: 10px;
+                                    y: 10px;
+                                    source: @image-url("../../livi-ui/ui/icons/VerifiedUserOutlined.svg");
+                                    colorize: Gx470YtmState.signed-in ? GxTheme.accent-ok : GxTheme.accent-warm;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+
+                                Text {
+                                    text: "YouTube Music Account";
+                                    color: GxTheme.text-primary;
+                                    font-size: 14.5px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: Gx470YtmState.connected
+                                        ? "Google Account · Live Chromium Bridge"
+                                        : (Gx470YtmState.has-saved-profile
+                                            ? "Google Account · Saved Profile on Headunit"
+                                            : "Google Account · Browser Session Offline");
+                                    color: Gx470YtmState.connected ? GxTheme.accent-ok : GxTheme.text-muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Rectangle {
+                                width: pill-txt.preferred-width + 18px;
+                                height: 26px;
+                                y: 6px;
+                                border-radius: 13px;
+                                background: Gx470YtmState.signed-in
+                                    ? GxTheme.ok-soft
+                                    : (Gx470YtmState.auth-in-progress ? GxTheme.cool-soft : GxTheme.accent-warm-soft);
+                                border-width: 1px;
+                                border-color: Gx470YtmState.signed-in
+                                    ? GxTheme.ok-border
+                                    : (Gx470YtmState.auth-in-progress ? GxTheme.cool-border : GxTheme.accent-warm-mid);
+
+                                pill-txt := Text {
+                                    x: 9px;
+                                    width: parent.width - 18px;
+                                    height: parent.height;
+                                    text: Gx470YtmState.signed-in
+                                        ? "Signed In"
+                                        : (Gx470YtmState.auth-in-progress ? "Signing In…" : "Not Signed In");
+                                    color: Gx470YtmState.signed-in
+                                        ? GxTheme.accent-ok
+                                        : (Gx470YtmState.auth-in-progress ? GxTheme.accent-cool-fg : GxTheme.accent-warm);
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Status detail card
+                        Rectangle {
+                            height: status-col.preferred-height;
+                            border-radius: 13px;
+                            background: GxTheme.surface-elevated;
+                            border-width: 1px;
+                            border-color: GxTheme.hairline;
+
+                            status-col := VerticalLayout {
+                                width: parent.width;
+                                padding: 12px;
+                                spacing: 4px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        y: 5px;
+                                        border-radius: 3.5px;
+                                        background: Gx470YtmState.signed-in
+                                            ? GxTheme.accent-ok
+                                            : (Gx470YtmState.auth-in-progress ? GxTheme.accent-cool-fg : GxTheme.accent-warm);
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: Gx470YtmState.signed-in
+                                            ? (Gx470YtmState.account-name != ""
+                                                ? "Signed in as " + Gx470YtmState.account-name
+                                                : "Signed in to Google Account")
+                                            : (Gx470YtmState.auth-in-progress
+                                                ? "Waiting for Google Sign-In…"
+                                                : (Gx470YtmState.has-saved-profile
+                                                    ? "Saved Google session found on headunit"
+                                                    : "Not signed in to Google"));
+                                        color: GxTheme.text-primary;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Text {
+                                    text: Gx470YtmState.auth-status != ""
+                                        ? Gx470YtmState.auth-status
+                                        : "Sign in once via the headunit browser so your liked songs, personal playlists, and YouTube Music audio stay authenticated across reboots.";
+                                    color: GxTheme.text-secondary;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Parked safety notice
+                        if !ytm-acct-card.parked && !Gx470YtmState.signed-in: Rectangle {
+                            height: 34px;
+                            border-radius: 10px;
+                            background: GxTheme.heat-soft;
+                            border-width: 1px;
+                            border-color: GxTheme.heat-border;
+
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: "Shift to Park (P) to sign in to Google safely";
+                                color: GxTheme.accent-heat-fg;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // Action buttons: signed out
+                        if !Gx470YtmState.signed-in && !Gx470YtmState.auth-in-progress: HorizontalLayout {
+                            height: 44px;
+                            spacing: 10px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                border-radius: 13px;
+                                opacity: ytm-acct-card.parked ? 1.0 : 0.45;
+                                background: signin-ta.pressed && ytm-acct-card.parked
+                                    ? GxTheme.primary-pressed
+                                    : GxTheme.text-primary;
+
+                                Text {
+                                    text: "Sign in with Google";
+                                    color: GxTheme.on-primary;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                signin-ta := TouchArea {
+                                    enabled: ytm-acct-card.parked;
+                                    clicked => {
+                                        Gx470YtmState.start-sign-in();
+                                    }
+                                }
+                            }
+
+                            if Gx470YtmState.has-saved-profile && !Gx470YtmState.connected: Rectangle {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                border-radius: 13px;
+                                background: reconn-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                                border-width: 1px;
+                                border-color: GxTheme.hairline-strong;
+
+                                Text {
+                                    text: "Reconnect Saved";
+                                    color: GxTheme.text-primary;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                reconn-ta := TouchArea {
+                                    clicked => {
+                                        Gx470YtmState.connect-saved-session();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Action buttons: auth in progress
+                        if Gx470YtmState.auth-in-progress: VerticalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                height: prog-txt.preferred-height + 16px;
+                                border-radius: 11px;
+                                background: GxTheme.cool-soft;
+                                border-width: 1px;
+                                border-color: GxTheme.cool-border;
+
+                                prog-txt := Text {
+                                    x: 12px;
+                                    y: 8px;
+                                    width: parent.width - 24px;
+                                    text: "Complete Google sign-in and any 2-step prompt in Chromium. GX 470 returns automatically once signed in.";
+                                    color: GxTheme.accent-cool-fg;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            Rectangle {
+                                height: 40px;
+                                border-radius: 12px;
+                                background: cancel-auth-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                                border-width: 1px;
+                                border-color: GxTheme.hairline-strong;
+
+                                Text {
+                                    text: "Cancel";
+                                    color: GxTheme.text-primary;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                cancel-auth-ta := TouchArea {
+                                    clicked => {
+                                        Gx470YtmState.cancel-sign-in();
+                                    }
+                                }
+                            }
+                        }
+
+                        // Action buttons: signed in
+                        if Gx470YtmState.signed-in: HorizontalLayout {
+                            height: 44px;
+                            spacing: 10px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                border-radius: 13px;
+                                opacity: ytm-acct-card.parked ? 1.0 : 0.45;
+                                background: switch-ta.pressed && ytm-acct-card.parked
+                                    ? GxTheme.surface-pressed
+                                    : GxTheme.chip-bg;
+                                border-width: 1px;
+                                border-color: GxTheme.hairline-strong;
+
+                                Text {
+                                    text: "Switch Account";
+                                    color: GxTheme.text-primary;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                switch-ta := TouchArea {
+                                    enabled: ytm-acct-card.parked;
+                                    clicked => {
+                                        Gx470YtmState.start-sign-in();
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                border-radius: 13px;
+                                background: signout-ta.pressed ? GxTheme.surface-pressed : GxTheme.danger-soft;
+                                border-width: 1px;
+                                border-color: GxTheme.danger-border;
+
+                                Text {
+                                    text: "Sign Out";
+                                    color: GxTheme.accent-rec;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                signout-ta := TouchArea {
+                                    clicked => {
+                                        Gx470YtmState.sign-out();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        SettingsView {
+            vertical-stretch: 1;
+        }
+    }
+}

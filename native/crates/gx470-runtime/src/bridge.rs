@@ -41,7 +41,14 @@ use crate::voice::{
     TtsSpeaker, VoiceIntent, VoiceMode, VoicePromptEngine, VoiceUrgency,
     capture_whisper_transcript, parse_voice_intent,
 };
-use crate::ytm::{YtmCommand, YtmExtensionEvent, YtmSnapshot};
+use crate::ytm::{
+    YtmCommand, YtmExtensionEvent, YtmNowPlaying, YtmPlaylist, YtmSearchFilter, YtmSnapshot,
+    YtmTrack,
+};
+use crate::ytm_audio::{self, NavidromeConfig, StandaloneAudioPlayer, is_subsonic_id};
+use crate::ytm_auth::{self, YtmAuthConfig, YtmAuthManager};
+use crate::ytm_store::{YtmLibraryData, YtmLibraryStore};
+use crate::ytm_api::{self, ArtworkCache};
 
 const INDEX_HTML: &str = include_str!("../../../../gx470/web/map/index.html");
 const MAP_JS: &str = include_str!("../../../../gx470/web/map/map.js");
@@ -257,6 +264,8 @@ pub struct BridgeConfig {
     pub ws_addr: String,
     pub pmtiles_dir: PathBuf,
     pub places_path: PathBuf,
+    pub ytm_store_path: PathBuf,
+    pub chromium_profile_dir: PathBuf,
     pub mock_gps: bool,
     pub gpsd_addr: String,
     pub livi_telemetry_addr: Option<String>,
@@ -269,7 +278,9 @@ impl Default for BridgeConfig {
             http_addr: "127.0.0.1:18470".to_string(),
             ws_addr: "127.0.0.1:18471".to_string(),
             pmtiles_dir: PathBuf::from(&home).join(".local/share/gx470/maps"),
-            places_path: PathBuf::from(home).join(".local/share/gx470/places.json"),
+            places_path: PathBuf::from(&home).join(".local/share/gx470/places.json"),
+            ytm_store_path: PathBuf::from(home).join(".local/share/gx470/ytm_library.json"),
+            chromium_profile_dir: ytm_auth::resolve_profile_dir(),
             mock_gps: false,
             gpsd_addr: "127.0.0.1:2947".to_string(),
             livi_telemetry_addr: None,
@@ -324,6 +335,13 @@ pub enum RuntimeUiEvent {
         status: String,
     },
     YtmUpdated(YtmSnapshot),
+    YtmArtworkReady {
+        url: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        accent_rgb: [u8; 3],
+    },
 }
 
 #[derive(Debug)]
@@ -346,7 +364,11 @@ pub struct BridgeState {
     pub route_options: RouteOptions,
     pub route_request_seq: u64,
     pub search_request_seq: u64,
+    pub ytm_search_seq: u64,
+    pub ytm_radio_seq: u64,
     pub ytm_snapshot: YtmSnapshot,
+    pub ytm_base_playlists: Vec<YtmPlaylist>,
+    pub ytm_store: YtmLibraryStore,
     pub pmtiles_files: Vec<String>,
     pub places: PlacesStore,
     pub dropped_pin: Option<DroppedPin>,
@@ -358,6 +380,8 @@ pub struct BridgeState {
 
 impl BridgeState {
     pub fn new(pmtiles_files: Vec<String>) -> Self {
+        let ytm_snapshot = YtmSnapshot::demo_default();
+        let ytm_base_playlists = ytm_snapshot.playlists.clone();
         Self {
             dark: true,
             layer: MapLayer::Vector,
@@ -377,7 +401,11 @@ impl BridgeState {
             route_options: RouteOptions::default(),
             route_request_seq: 0,
             search_request_seq: 0,
-            ytm_snapshot: YtmSnapshot::demo_default(),
+            ytm_search_seq: 0,
+            ytm_radio_seq: 0,
+            ytm_snapshot,
+            ytm_base_playlists,
+            ytm_store: YtmLibraryStore::seeded_default(),
             pmtiles_files,
             places: PlacesStore::seeded_default(),
             dropped_pin: None,
@@ -386,6 +414,11 @@ impl BridgeState {
             voice_listening: false,
             latest_gps: GpsFix::default(),
         }
+    }
+
+    pub fn sync_ytm_store_snapshot(&mut self) {
+        self.ytm_store
+            .apply_to_snapshot(&mut self.ytm_snapshot, &self.ytm_base_playlists);
     }
 }
 
@@ -438,6 +471,40 @@ pub struct BridgeAppState {
     pub mock_cmd_tx: mpsc::UnboundedSender<MockDriverCmd>,
     pub preview: PreviewBridge,
     pub tts: TtsSpeaker,
+    pub ytm_artwork: Arc<ArtworkCache>,
+    pub ytm_audio: StandaloneAudioPlayer,
+    pub ytm_auth: YtmAuthManager,
+    pub navidrome: Option<NavidromeConfig>,
+}
+
+fn now_playing_to_track(np: &YtmNowPlaying) -> Option<YtmTrack> {
+    if np.video_id.trim().is_empty() || np.title.trim().is_empty() {
+        return None;
+    }
+    Some(YtmTrack {
+        id: np.video_id.clone(),
+        title: np.title.clone(),
+        artist: np.artist.clone(),
+        album: np.album.clone(),
+        duration: YtmSnapshot::format_clock(np.duration_sec),
+        duration_sec: np.duration_sec,
+        artwork_url: np.artwork_url.clone(),
+        liked: np.liked,
+    })
+}
+
+fn sync_audio_for_state(app: &BridgeAppState, force_restart: bool) {
+    let (track_id, elapsed_sec, playing, connected) = {
+        let st = app.state.lock().expect("bridge state lock");
+        (
+            st.ytm_snapshot.now_playing.video_id.clone(),
+            st.ytm_snapshot.now_playing.elapsed_sec,
+            st.ytm_snapshot.now_playing.playing,
+            st.ytm_clients > 0,
+        )
+    };
+    app.ytm_audio
+        .sync_playback(&track_id, elapsed_sec, playing, connected, force_restart);
 }
 
 fn emit_voice_prompt(app: &BridgeAppState, text: String, urgency: VoiceUrgency) {
@@ -1681,6 +1748,139 @@ impl RuntimeHandle {
                 });
                 Some("add_stop")
             }
+            VoiceIntent::MusicPause => {
+                self.send_ytm_command(YtmCommand::SetPlaying { playing: false });
+                emit_voice_prompt(&self.inner, "Music paused".into(), VoiceUrgency::Routine);
+                Some("music_pause")
+            }
+            VoiceIntent::MusicResume => {
+                self.send_ytm_command(YtmCommand::SetPlaying { playing: true });
+                emit_voice_prompt(&self.inner, "Resuming music".into(), VoiceUrgency::Routine);
+                Some("music_resume")
+            }
+            VoiceIntent::MusicNext => {
+                self.send_ytm_command(YtmCommand::Next);
+                let title = self.snapshot_ytm().now_playing.title;
+                let msg = if title.is_empty() {
+                    "Skipping to next track".to_string()
+                } else {
+                    format!("Skipping to {title}")
+                };
+                emit_voice_prompt(&self.inner, msg, VoiceUrgency::Routine);
+                Some("music_next")
+            }
+            VoiceIntent::MusicPrev => {
+                self.send_ytm_command(YtmCommand::Prev);
+                emit_voice_prompt(
+                    &self.inner,
+                    "Playing previous track".into(),
+                    VoiceUrgency::Routine,
+                );
+                Some("music_prev")
+            }
+            VoiceIntent::MusicSetShuffle(enabled) => {
+                self.send_ytm_command(YtmCommand::SetShuffle { enabled });
+                let msg = if enabled { "Shuffle on" } else { "Shuffle off" };
+                emit_voice_prompt(&self.inner, msg.to_string(), VoiceUrgency::Routine);
+                Some("music_shuffle")
+            }
+            VoiceIntent::MusicLike => {
+                self.send_ytm_command(YtmCommand::ToggleLike);
+                let liked = self.snapshot_ytm().now_playing.liked;
+                let msg = if liked {
+                    "Liked track"
+                } else {
+                    "Removed like"
+                };
+                emit_voice_prompt(&self.inner, msg.to_string(), VoiceUrgency::Routine);
+                Some("music_like")
+            }
+            VoiceIntent::MusicStartRadio => {
+                self.ytm_start_radio(String::new());
+                emit_voice_prompt(
+                    &self.inner,
+                    "Starting radio mix".into(),
+                    VoiceUrgency::Routine,
+                );
+                Some("music_radio")
+            }
+            VoiceIntent::MusicPlayQuery(query) => {
+                let matched_playlist = {
+                    let st = self.inner.state.lock().expect("bridge state lock");
+                    st.ytm_snapshot
+                        .playlists
+                        .iter()
+                        .find(|p| {
+                            p.title.eq_ignore_ascii_case(&query)
+                                || p.id.eq_ignore_ascii_case(&query)
+                        })
+                        .cloned()
+                };
+                if let Some(pl) = matched_playlist {
+                    self.ytm_open_playlist(pl.id, pl.title.clone(), pl.browse_id);
+                    emit_voice_prompt(
+                        &self.inner,
+                        format!("Playing {}", pl.title),
+                        VoiceUrgency::Routine,
+                    );
+                } else {
+                    let handle = self.clone();
+                    let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::VoicePrompt {
+                        text: format!("Searching YouTube Music for {query}..."),
+                        is_alert: false,
+                    });
+                    self.inner.rt.spawn(async move {
+                        let nav_songs = if let Some(ref nav_cfg) = handle.inner.navidrome {
+                            ytm_audio::subsonic_search(&handle.inner.http_client, nav_cfg, &query)
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let songs = ytm_api::search_songs(&handle.inner.http_client, &query).await;
+                        let mut combined_songs = nav_songs;
+                        combined_songs.extend(songs);
+                        let chosen = {
+                            let mut st = handle.inner.state.lock().expect("bridge state lock");
+                            st.ytm_store.record_recent_search(&query);
+                            if !combined_songs.is_empty() {
+                                st.ytm_snapshot.search_results = combined_songs;
+                            } else {
+                                let (local_tracks, _) = st.ytm_store.search_local(&query);
+                                if !local_tracks.is_empty() {
+                                    st.ytm_snapshot.search_results = local_tracks;
+                                } else {
+                                    st.ytm_snapshot
+                                        .apply_local_command(&YtmCommand::Search {
+                                            query: query.clone(),
+                                        });
+                                }
+                            }
+                            st.sync_ytm_store_snapshot();
+                            st.ytm_snapshot.search_results.first().cloned()
+                        };
+                        if let Some(track) = chosen {
+                            let track_id = track.id.clone();
+                            let title = track.title.clone();
+                            let artist = track.artist.clone();
+                            handle.ytm_play_track_by_id(track_id);
+                            let msg = if artist.is_empty() {
+                                format!("Playing {title}")
+                            } else {
+                                format!("Playing {title} by {artist}")
+                            };
+                            emit_voice_prompt(&handle.inner, msg, VoiceUrgency::Routine);
+                        } else {
+                            emit_voice_prompt(
+                                &handle.inner,
+                                format!("Couldn't find {query} on YouTube Music"),
+                                VoiceUrgency::Alert,
+                            );
+                        }
+                    });
+                }
+                Some("music_play")
+            }
         }
     }
 
@@ -1699,20 +1899,605 @@ impl RuntimeHandle {
             .send(RuntimeUiEvent::SearchBusy(false));
     }
 
-    pub fn send_ytm_command(&self, cmd: YtmCommand) {
-        let maybe_snapshot = {
+    pub fn ytm_request_artwork_urls(&self, urls: Vec<String>) {
+        request_ytm_artwork_urls(&self.inner, urls);
+    }
+
+    pub fn ytm_search_debounced(&self, query: String, delay_ms: u64) {
+        let req_seq = {
             let mut st = self.inner.state.lock().expect("bridge state lock");
-            if st.ytm_clients == 0 {
-                st.ytm_snapshot.apply_local_command(&cmd);
-                Some(st.ytm_snapshot.clone())
+            st.ytm_search_seq = st.ytm_search_seq.wrapping_add(1);
+            let seq = st.ytm_search_seq;
+            let trimmed = query.trim();
+            if trimmed.is_empty() {
+                st.ytm_snapshot.search_results.clear();
+                st.ytm_snapshot.search_playlists.clear();
+                st.ytm_snapshot.search_suggestions.clear();
+                st.ytm_snapshot.search_loading = false;
+                let _ = self
+                    .inner
+                    .ui_events_tx
+                    .send(RuntimeUiEvent::YtmUpdated(st.ytm_snapshot.clone()));
+                return;
+            }
+            st.ytm_snapshot.search_loading = true;
+            let _ = self
+                .inner
+                .ui_events_tx
+                .send(RuntimeUiEvent::YtmUpdated(st.ytm_snapshot.clone()));
+            seq
+        };
+
+        let inner = self.inner.clone();
+        self.inner.rt.spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let current_seq = inner.state.lock().expect("bridge state lock").ytm_search_seq;
+            if current_seq != req_seq {
+                return;
+            }
+
+            let trimmed = query.trim().to_string();
+            let nav_cfg = inner.navidrome.clone();
+            let nav_http = inner.http_client.clone();
+            let nav_query = trimmed.clone();
+            let (suggestions, songs, playlists, nav_songs) = tokio::join!(
+                ytm_api::fetch_suggestions(&inner.http_client, &trimmed),
+                ytm_api::search_songs(&inner.http_client, &trimmed),
+                ytm_api::search_playlists(&inner.http_client, &trimmed),
+                async move {
+                    if let Some(cfg) = nav_cfg {
+                        ytm_audio::subsonic_search(&nav_http, &cfg, &nav_query)
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                },
+            );
+
+            let (snap, connected, art_urls) = {
+                let mut st = inner.state.lock().expect("bridge state lock");
+                if st.ytm_search_seq != req_seq {
+                    return;
+                }
+                st.ytm_snapshot.search_loading = false;
+                st.ytm_store.record_recent_search(&trimmed);
+                let (local_tracks, local_playlists) = st.ytm_store.search_local(&trimmed);
+
+                let mut merged_songs = nav_songs;
+                for song in songs {
+                    if !merged_songs.iter().any(|existing| existing.id == song.id) {
+                        merged_songs.push(song);
+                    }
+                }
+                let mut merged_playlists = playlists;
+                for pl in local_playlists {
+                    if !merged_playlists.iter().any(|existing| existing.id == pl.id) {
+                        merged_playlists.insert(0, pl);
+                    }
+                }
+
+                let online_hit = !merged_songs.is_empty() || !merged_playlists.is_empty();
+                if online_hit {
+                    st.ytm_snapshot.search_results = merged_songs;
+                    st.ytm_snapshot.search_playlists = merged_playlists;
+                    st.ytm_snapshot.search_suggestions = suggestions;
+                    st.ytm_snapshot.source_label = if st.ytm_clients > 0 {
+                        "Live Bridge".to_string()
+                    } else {
+                        "YouTube Music Catalog".to_string()
+                    };
+                } else {
+                    st.ytm_snapshot.apply_local_command(&YtmCommand::Search {
+                        query: trimmed.clone(),
+                    });
+                    for track in local_tracks {
+                        if !st
+                            .ytm_snapshot
+                            .search_results
+                            .iter()
+                            .any(|existing| existing.id == track.id)
+                        {
+                            st.ytm_snapshot.search_results.insert(0, track);
+                        }
+                    }
+                    st.ytm_snapshot.search_playlists.clear();
+                    st.ytm_snapshot.search_suggestions = suggestions;
+                    st.ytm_snapshot.source_label = "Offline Demo".to_string();
+                }
+
+                st.sync_ytm_store_snapshot();
+
+                let urls = st.ytm_snapshot.collect_artwork_urls(10);
+                (st.ytm_snapshot.clone(), st.ytm_clients > 0, urls)
+            };
+
+            let _ = inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+            request_ytm_artwork_urls(&inner, art_urls);
+            if connected {
+                let _ = inner.ytm_cmd_tx.send(YtmCommand::Search { query: trimmed });
+            }
+        });
+    }
+
+    pub fn ytm_clear_search(&self) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_search_seq = st.ytm_search_seq.wrapping_add(1);
+            st.ytm_snapshot.search_results.clear();
+            st.ytm_snapshot.search_playlists.clear();
+            st.ytm_snapshot.search_suggestions.clear();
+            st.ytm_snapshot.search_loading = false;
+            st.ytm_snapshot.clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::YtmUpdated(snap));
+    }
+
+    pub fn ytm_set_search_filter(&self, filter: YtmSearchFilter) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_snapshot.search_filter = filter;
+            st.ytm_snapshot.clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::YtmUpdated(snap));
+    }
+
+    pub fn ytm_play_track_by_id(&self, id: String) {
+        let found: Option<(YtmTrack, bool)> = {
+            let st = self.inner.state.lock().expect("bridge state lock");
+            if let Some(t) = st.ytm_snapshot.search_results.iter().find(|t| t.id == id) {
+                Some((t.clone(), true))
+            } else if let Some(t) = st.ytm_snapshot.queue.iter().find(|t| t.id == id) {
+                Some((t.clone(), false))
+            } else if let Some(t) = st.ytm_snapshot.recent_tracks.iter().find(|t| t.id == id) {
+                Some((t.clone(), false))
             } else {
                 None
             }
         };
-        if let Some(snap) = maybe_snapshot {
-            let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+
+        let Some((track, from_search)) = found else {
+            self.send_ytm_command(YtmCommand::PlayTrack { id });
+            return;
+        };
+
+        let video_id = track.id.clone();
+        let play_cmd = YtmCommand::PlayVideo {
+            video_id: video_id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            duration_sec: track.duration_sec,
+            artwork_url: track.artwork_url.clone(),
+        };
+
+        let (snap, connected, art_urls) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            if st.ytm_clients == 0 {
+                if from_search {
+                    st.ytm_snapshot.now_playing.playlist = "Search".to_string();
+                }
+                st.ytm_snapshot.apply_local_command(&play_cmd);
+            } else {
+                if from_search {
+                    st.ytm_snapshot.now_playing.playlist = "Search".to_string();
+                }
+                st.ytm_snapshot.now_playing.video_id = track.id.clone();
+                st.ytm_snapshot.now_playing.title = track.title.clone();
+                st.ytm_snapshot.now_playing.artist = track.artist.clone();
+                st.ytm_snapshot.now_playing.album = track.album.clone();
+                st.ytm_snapshot.now_playing.artwork_url = track.artwork_url.clone();
+                st.ytm_snapshot.now_playing.duration_sec = track.duration_sec;
+                st.ytm_snapshot.now_playing.elapsed_sec = 0;
+                st.ytm_snapshot.now_playing.playing = true;
+            }
+            st.ytm_store.record_recent_track(track.clone());
+            st.sync_ytm_store_snapshot();
+            let urls = st.ytm_snapshot.collect_artwork_urls(8);
+            (st.ytm_snapshot.clone(), st.ytm_clients > 0, urls)
+        };
+
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::YtmUpdated(snap));
+        request_ytm_artwork_urls(&self.inner, art_urls);
+        sync_audio_for_state(&self.inner, true);
+
+        if connected && !is_subsonic_id(&video_id) {
+            let _ = self.inner.ytm_cmd_tx.send(play_cmd);
+            let _ = self
+                .inner
+                .ytm_cmd_tx
+                .send(YtmCommand::PlayTrack { id: video_id.clone() });
         }
+
+        if from_search && !video_id.starts_with("search-") && !is_subsonic_id(&video_id) {
+            spawn_ytm_radio_inner(&self.inner, video_id);
+        }
+    }
+
+    pub fn ytm_play_recent(&self, id: String) {
+        self.ytm_play_track_by_id(id);
+    }
+
+    pub fn ytm_toggle_pin_playlist(
+        &self,
+        id: String,
+        title: String,
+        subtitle: String,
+        browse_id: String,
+    ) {
+        let (snap, urls) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let mut matched = st
+                .ytm_snapshot
+                .search_playlists
+                .iter()
+                .chain(st.ytm_snapshot.playlists.iter())
+                .find(|p| {
+                    (!id.is_empty() && p.id == id)
+                        || (!browse_id.is_empty() && p.browse_id == browse_id)
+                })
+                .cloned()
+                .unwrap_or_else(|| YtmPlaylist {
+                    id: if id.is_empty() {
+                        browse_id.clone()
+                    } else {
+                        id.clone()
+                    },
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    track_count: 0,
+                    artwork_url: String::new(),
+                    browse_id: browse_id.clone(),
+                    pinned: false,
+                });
+            if matched.title.is_empty() {
+                matched.title = title;
+            }
+            if matched.subtitle.is_empty() {
+                matched.subtitle = subtitle;
+            }
+            if matched.browse_id.is_empty() {
+                matched.browse_id = browse_id;
+            }
+            st.ytm_store.toggle_pin_playlist(matched);
+            st.sync_ytm_store_snapshot();
+            let urls = st.ytm_snapshot.collect_artwork_urls(8);
+            (st.ytm_snapshot.clone(), urls)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::YtmUpdated(snap));
+        request_ytm_artwork_urls(&self.inner, urls);
+    }
+
+    pub fn ytm_start_radio(&self, video_id: String) {
+        let vid = if video_id.trim().is_empty() {
+            self.inner
+                .state
+                .lock()
+                .expect("bridge state lock")
+                .ytm_snapshot
+                .now_playing
+                .video_id
+                .clone()
+        } else {
+            video_id
+        };
+        if vid.trim().is_empty() {
+            return;
+        }
+        spawn_ytm_radio_inner(&self.inner, vid.clone());
+        let _ = self
+            .inner
+            .ytm_cmd_tx
+            .send(YtmCommand::StartRadio { video_id: vid });
+    }
+
+    pub fn ytm_open_playlist(&self, id: String, title: String, browse_id: String) {
+        if id == "liked-songs" {
+            let (snap, art_urls) = {
+                let mut st = self.inner.state.lock().expect("bridge state lock");
+                let liked = st.ytm_store.liked_tracks().to_vec();
+                st.ytm_snapshot.now_playing.playlist = "Liked Songs".to_string();
+                if !liked.is_empty() {
+                    st.ytm_snapshot.queue = liked;
+                    st.ytm_snapshot.active_queue_index = 0;
+                    st.ytm_snapshot
+                        .apply_local_command(&YtmCommand::PlayQueueIndex { index: 0 });
+                    if let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing) {
+                        st.ytm_store.record_recent_track(track);
+                    }
+                } else {
+                    st.ytm_snapshot
+                        .apply_local_command(&YtmCommand::PlayPlaylist { id: id.clone() });
+                }
+                st.sync_ytm_store_snapshot();
+                let urls = st.ytm_snapshot.collect_artwork_urls(8);
+                (st.ytm_snapshot.clone(), urls)
+            };
+            let _ = self
+                .inner
+                .ui_events_tx
+                .send(RuntimeUiEvent::YtmUpdated(snap));
+            request_ytm_artwork_urls(&self.inner, art_urls);
+            sync_audio_for_state(&self.inner, true);
+            let _ = self
+                .inner
+                .ytm_cmd_tx
+                .send(YtmCommand::PlayPlaylist { id });
+            return;
+        }
+
+        if (is_subsonic_id(&id) || is_subsonic_id(&browse_id))
+            && let Some(nav_cfg) = self.inner.navidrome.clone()
+        {
+            let target_id = if is_subsonic_id(&browse_id) {
+                browse_id.clone()
+            } else {
+                id.clone()
+            };
+            let req_seq = {
+                let mut st = self.inner.state.lock().expect("bridge state lock");
+                st.ytm_radio_seq = st.ytm_radio_seq.wrapping_add(1);
+                if !title.trim().is_empty() {
+                    st.ytm_snapshot.now_playing.playlist = title.trim().to_string();
+                }
+                st.ytm_radio_seq
+            };
+            let inner = self.inner.clone();
+            let pl_title = title.trim().to_string();
+            self.inner.rt.spawn(async move {
+                let Ok(tracks) =
+                    ytm_audio::subsonic_playlist_tracks(&inner.http_client, &nav_cfg, &target_id)
+                        .await
+                else {
+                    return;
+                };
+                if tracks.is_empty() {
+                    return;
+                }
+                let (snap, urls) = {
+                    let mut st = inner.state.lock().expect("bridge state lock");
+                    if st.ytm_radio_seq != req_seq {
+                        return;
+                    }
+                    if !pl_title.is_empty() {
+                        st.ytm_snapshot.now_playing.playlist = pl_title;
+                    }
+                    st.ytm_snapshot.queue = tracks;
+                    st.ytm_snapshot.active_queue_index = 0;
+                    st.ytm_snapshot
+                        .apply_local_command(&YtmCommand::PlayQueueIndex { index: 0 });
+                    if let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing) {
+                        st.ytm_store.record_recent_track(track);
+                    }
+                    st.sync_ytm_store_snapshot();
+                    let urls = st.ytm_snapshot.collect_artwork_urls(8);
+                    (st.ytm_snapshot.clone(), urls)
+                };
+                let _ = inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+                request_ytm_artwork_urls(&inner, urls);
+                sync_audio_for_state(&inner, true);
+            });
+            return;
+        }
+
+        let cmd = YtmCommand::PlayPlaylist { id: id.clone() };
+        let (snap, art_urls) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            if !title.trim().is_empty() {
+                st.ytm_snapshot.now_playing.playlist = title.trim().to_string();
+            }
+            if st.ytm_clients == 0 {
+                st.ytm_snapshot.apply_local_command(&cmd);
+                if let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing) {
+                    st.ytm_store.record_recent_track(track);
+                }
+                st.sync_ytm_store_snapshot();
+            }
+            let urls = st.ytm_snapshot.collect_artwork_urls(8);
+            (st.ytm_snapshot.clone(), urls)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::YtmUpdated(snap));
+        request_ytm_artwork_urls(&self.inner, art_urls);
+        sync_audio_for_state(&self.inner, true);
         let _ = self.inner.ytm_cmd_tx.send(cmd);
+
+        if !browse_id.trim().is_empty() {
+            let req_seq = {
+                let mut st = self.inner.state.lock().expect("bridge state lock");
+                st.ytm_radio_seq = st.ytm_radio_seq.wrapping_add(1);
+                st.ytm_radio_seq
+            };
+            let inner = self.inner.clone();
+            let bid = browse_id.trim().to_string();
+            let pl_title = title.trim().to_string();
+            self.inner.rt.spawn(async move {
+                let tracks = ytm_api::fetch_playlist_tracks(&inner.http_client, &bid).await;
+                if tracks.is_empty() {
+                    return;
+                }
+                let (snap, urls) = {
+                    let mut st = inner.state.lock().expect("bridge state lock");
+                    if st.ytm_radio_seq != req_seq {
+                        return;
+                    }
+                    if !pl_title.is_empty() {
+                        st.ytm_snapshot.now_playing.playlist = pl_title;
+                    }
+                    st.ytm_snapshot.queue = tracks;
+                    st.ytm_snapshot.active_queue_index = 0;
+                    st.ytm_snapshot.apply_local_command(&YtmCommand::PlayQueueIndex { index: 0 });
+                    if let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing) {
+                        st.ytm_store.record_recent_track(track);
+                    }
+                    st.sync_ytm_store_snapshot();
+                    let urls = st.ytm_snapshot.collect_artwork_urls(8);
+                    (st.ytm_snapshot.clone(), urls)
+                };
+                let _ = inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+                request_ytm_artwork_urls(&inner, urls);
+                sync_audio_for_state(&inner, true);
+            });
+        }
+    }
+
+    pub fn send_ytm_command(&self, cmd: YtmCommand) {
+        let force_restart = matches!(
+            cmd,
+            YtmCommand::Seek { .. }
+                | YtmCommand::Next
+                | YtmCommand::Prev
+                | YtmCommand::PlayTrack { .. }
+                | YtmCommand::PlayQueueIndex { .. }
+                | YtmCommand::PlayPlaylist { .. }
+                | YtmCommand::PlayVideo { .. }
+        );
+        let maybe_snapshot = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            if st.ytm_clients == 0 {
+                let prev_vid = st.ytm_snapshot.now_playing.video_id.clone();
+                st.ytm_snapshot.apply_local_command(&cmd);
+                if matches!(cmd, YtmCommand::ToggleLike)
+                    && let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing)
+                {
+                    let liked = st.ytm_snapshot.now_playing.liked;
+                    st.ytm_store.set_liked(&track, liked);
+                }
+                if st.ytm_snapshot.now_playing.video_id != prev_vid
+                    && let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing)
+                {
+                    st.ytm_store.record_recent_track(track);
+                }
+                st.sync_ytm_store_snapshot();
+                Some((
+                    st.ytm_snapshot.clone(),
+                    st.ytm_snapshot.collect_artwork_urls(8),
+                ))
+            } else {
+                if matches!(cmd, YtmCommand::ToggleLike) {
+                    st.ytm_snapshot.now_playing.liked = !st.ytm_snapshot.now_playing.liked;
+                    if let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing) {
+                        let liked = st.ytm_snapshot.now_playing.liked;
+                        st.ytm_store.set_liked(&track, liked);
+                    }
+                    st.sync_ytm_store_snapshot();
+                    let _ = self
+                        .inner
+                        .ui_events_tx
+                        .send(RuntimeUiEvent::YtmUpdated(st.ytm_snapshot.clone()));
+                }
+                None
+            }
+        };
+        if let Some((snap, urls)) = maybe_snapshot {
+            let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+            request_ytm_artwork_urls(&self.inner, urls);
+        }
+        sync_audio_for_state(&self.inner, force_restart);
+        let _ = self.inner.ytm_cmd_tx.send(cmd);
+    }
+
+    pub fn ytm_start_sign_in(&self) {
+        let (connected, prev_status) = {
+            let st = self.inner.state.lock().expect("bridge state lock");
+            (st.ytm_clients > 0, st.ytm_snapshot.auth_status.clone())
+        };
+        let _ = prev_status;
+        if connected {
+            let snap = {
+                let mut st = self.inner.state.lock().expect("bridge state lock");
+                st.ytm_snapshot.auth_in_progress = true;
+                st.ytm_snapshot.auth_status =
+                    "Opened Google Sign-In in YouTube Music browser".to_string();
+                st.ytm_snapshot.clone()
+            };
+            let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+            let _ = self.inner.ytm_cmd_tx.send(YtmCommand::OpenSignIn);
+            return;
+        }
+
+        let res = self.inner.ytm_auth.launch_browser(true);
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            match res {
+                Ok(msg) => {
+                    st.ytm_snapshot.auth_in_progress = true;
+                    st.ytm_snapshot.auth_status = msg;
+                }
+                Err(err) => {
+                    st.ytm_snapshot.auth_in_progress = false;
+                    st.ytm_snapshot.auth_status = err;
+                }
+            }
+            st.ytm_snapshot.has_saved_profile = self.inner.ytm_auth.has_saved_profile();
+            st.ytm_snapshot.clone()
+        };
+        let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+    }
+
+    pub fn ytm_connect_saved_session(&self) {
+        let res = self.inner.ytm_auth.launch_browser(false);
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_snapshot.auth_in_progress = false;
+            st.ytm_snapshot.auth_status = match res {
+                Ok(msg) | Err(msg) => msg,
+            };
+            st.ytm_snapshot.has_saved_profile = self.inner.ytm_auth.has_saved_profile();
+            st.ytm_snapshot.clone()
+        };
+        let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+    }
+
+    pub fn ytm_cancel_sign_in(&self) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_snapshot.auth_in_progress = false;
+            st.ytm_snapshot.auth_status.clear();
+            st.ytm_snapshot.clone()
+        };
+        let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+    }
+
+    pub fn ytm_sign_out(&self, reset_profile: bool) {
+        let connected = self.inner.state.lock().expect("bridge state lock").ytm_clients > 0;
+        if connected {
+            let _ = self.inner.ytm_cmd_tx.send(YtmCommand::SignOut);
+        }
+        if reset_profile {
+            let _ = self.inner.ytm_auth.clear_saved_profile();
+        }
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_snapshot.signed_in = false;
+            st.ytm_snapshot.account_name.clear();
+            st.ytm_snapshot.auth_in_progress = false;
+            st.ytm_snapshot.has_saved_profile = self.inner.ytm_auth.has_saved_profile();
+            st.ytm_snapshot.auth_status = "Signed out of Google Account".to_string();
+            st.ytm_snapshot.source_label = if st.ytm_clients > 0 {
+                "Live · Guest".to_string()
+            } else {
+                "YouTube Music Catalog".to_string()
+            };
+            st.ytm_snapshot.clone()
+        };
+        let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
     }
 }
 
@@ -2083,6 +2868,37 @@ async fn post_voice_transcript(
     })
 }
 
+async fn get_ytm_status(State(app): State<BridgeAppState>) -> Json<YtmSnapshot> {
+    let st = app.state.lock().expect("bridge state lock");
+    Json(st.ytm_snapshot.clone())
+}
+
+async fn get_ytm_library(State(app): State<BridgeAppState>) -> Json<YtmLibraryData> {
+    let st = app.state.lock().expect("bridge state lock");
+    Json(st.ytm_store.data().clone())
+}
+
+async fn post_ytm_command(
+    State(app): State<BridgeAppState>,
+    Json(cmd): Json<YtmCommand>,
+) -> Json<YtmSnapshot> {
+    let handle = RuntimeHandle::from_app(app);
+    handle.send_ytm_command(cmd);
+    Json(handle.snapshot_ytm())
+}
+
+async fn post_ytm_auth_signin(State(app): State<BridgeAppState>) -> Json<YtmSnapshot> {
+    let handle = RuntimeHandle::from_app(app);
+    handle.ytm_start_sign_in();
+    Json(handle.snapshot_ytm())
+}
+
+async fn post_ytm_auth_signout(State(app): State<BridgeAppState>) -> Json<YtmSnapshot> {
+    let handle = RuntimeHandle::from_app(app);
+    handle.ytm_sign_out(false);
+    Json(handle.snapshot_ytm())
+}
+
 /// Builds the Axum HTTP router for MapLibre assets, live web preview, status, route queue, and `.pmtiles` ranges.
 pub fn build_http_router(app: BridgeAppState) -> Router {
     Router::new()
@@ -2093,6 +2909,11 @@ pub fn build_http_router(app: BridgeAppState) -> Router {
         .route("/api/dev/off-route", post(post_dev_off_route))
         .route("/api/places", get(get_places))
         .route("/api/voice/transcript", post(post_voice_transcript))
+        .route("/api/ytm/status", get(get_ytm_status))
+        .route("/api/ytm/library", get(get_ytm_library))
+        .route("/api/ytm/command", post(post_ytm_command))
+        .route("/api/ytm/auth/signin", post(post_ytm_auth_signin))
+        .route("/api/ytm/auth/signout", post(post_ytm_auth_signout))
         .route("/map", get(serve_map_html))
         .route("/map.js", get(serve_map_js))
         .route("/map.css", get(serve_map_css))
@@ -2284,6 +3105,30 @@ fn decrement_map_clients(app: &BridgeAppState) {
     let _ = app.ui_events_tx.send(ev);
 }
 
+fn merge_ws_now_playing(
+    snap: &mut YtmSnapshot,
+    mut incoming: YtmNowPlaying,
+    artwork: &ArtworkCache,
+) {
+    let same_track = (!incoming.video_id.is_empty()
+        && incoming.video_id == snap.now_playing.video_id)
+        || incoming.title == snap.now_playing.title;
+    if incoming.playlist.trim().is_empty() && same_track {
+        incoming.playlist = snap.now_playing.playlist.clone();
+    }
+    if incoming.artwork_url == snap.now_playing.artwork_url && !incoming.artwork_url.is_empty() {
+        incoming.accent_rgb = snap.now_playing.accent_rgb;
+    } else if incoming.accent_rgb == [200, 169, 126]
+        && !incoming.artwork_url.is_empty()
+        && let Some(hit) = artwork.get(&incoming.artwork_url)
+    {
+        incoming.accent_rgb = hit.accent_rgb;
+    }
+    snap.now_playing = incoming;
+    snap.connected = true;
+    snap.source_label = "Live Bridge".to_string();
+}
+
 async fn run_ytm_ws_client(
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     app: BridgeAppState,
@@ -2295,8 +3140,10 @@ async fn run_ytm_ws_client(
         let mut st = app.state.lock().expect("bridge state lock");
         st.ytm_clients += 1;
         st.ytm_snapshot.connected = true;
+        st.ytm_snapshot.source_label = "Live Bridge".to_string();
         RuntimeUiEvent::YtmUpdated(st.ytm_snapshot.clone())
     };
+    app.ytm_audio.stop();
     let _ = app.ui_events_tx.send(snap_ev);
 
     if let Ok(req_sync) = serde_json::to_string(&YtmCommand::RequestSync) {
@@ -2322,20 +3169,29 @@ async fn run_ytm_ws_client(
                 match msg {
                     Some(Ok(Message::Text(txt))) => {
                         if let Ok(ev) = serde_json::from_str::<YtmExtensionEvent>(txt.as_str()) {
-                            let snap = {
+                            let (snap, art_urls, should_focus) = {
                                 let mut st = app.state.lock().expect("bridge state lock");
                                 st.ytm_snapshot.connected = true;
-                                match ev {
+                                st.ytm_snapshot.has_saved_profile =
+                                    app.ytm_auth.has_saved_profile();
+                                let prev_vid = st.ytm_snapshot.now_playing.video_id.clone();
+                                let (ev_signed_in, ev_account_name) = match ev {
                                     YtmExtensionEvent::StateSync {
                                         now_playing,
                                         playlists,
                                         queue,
                                         active_queue_index,
                                         search_results,
+                                        signed_in,
+                                        account_name,
                                     } => {
-                                        st.ytm_snapshot.now_playing = now_playing;
+                                        merge_ws_now_playing(
+                                            &mut st.ytm_snapshot,
+                                            now_playing,
+                                            &app.ytm_artwork,
+                                        );
                                         if !playlists.is_empty() {
-                                            st.ytm_snapshot.playlists = playlists;
+                                            st.ytm_base_playlists = playlists;
                                         }
                                         if !queue.is_empty() {
                                             st.ytm_snapshot.queue = queue;
@@ -2344,6 +3200,7 @@ async fn run_ytm_ws_client(
                                         if let Some(sr) = search_results {
                                             st.ytm_snapshot.search_results = sr;
                                         }
+                                        (signed_in, account_name)
                                     }
                                     YtmExtensionEvent::PlaybackTick {
                                         now_playing,
@@ -2351,12 +3208,18 @@ async fn run_ytm_ws_client(
                                         queue,
                                         active_queue_index,
                                         search_results,
+                                        signed_in,
+                                        account_name,
                                     } => {
-                                        st.ytm_snapshot.now_playing = now_playing;
+                                        merge_ws_now_playing(
+                                            &mut st.ytm_snapshot,
+                                            now_playing,
+                                            &app.ytm_artwork,
+                                        );
                                         if let Some(pl) = playlists
                                             && !pl.is_empty()
                                         {
-                                            st.ytm_snapshot.playlists = pl;
+                                            st.ytm_base_playlists = pl;
                                         }
                                         if let Some(q) = queue
                                             && !q.is_empty()
@@ -2369,11 +3232,54 @@ async fn run_ytm_ws_client(
                                         if let Some(sr) = search_results {
                                             st.ytm_snapshot.search_results = sr;
                                         }
+                                        (signed_in, account_name)
                                     }
+                                };
+                                if let Some(signed) = ev_signed_in {
+                                    st.ytm_snapshot.signed_in = signed;
+                                    if !signed {
+                                        st.ytm_snapshot.account_name.clear();
+                                    } else if let Some(name) = ev_account_name {
+                                        st.ytm_snapshot.account_name = name;
+                                    }
+                                    st.ytm_snapshot.source_label = if signed {
+                                        "Google Account".to_string()
+                                    } else {
+                                        "Live · Guest".to_string()
+                                    };
+                                } else if let Some(name) = ev_account_name
+                                    && st.ytm_snapshot.signed_in
+                                {
+                                    st.ytm_snapshot.account_name = name;
                                 }
-                                st.ytm_snapshot.clone()
+                                let mut focus_now = false;
+                                if st.ytm_snapshot.auth_in_progress && st.ytm_snapshot.signed_in {
+                                    st.ytm_snapshot.auth_in_progress = false;
+                                    st.ytm_snapshot.auth_status =
+                                        if st.ytm_snapshot.account_name.is_empty() {
+                                            "Signed in to Google Account".to_string()
+                                        } else {
+                                            format!(
+                                                "Signed in as {}",
+                                                st.ytm_snapshot.account_name
+                                            )
+                                        };
+                                    focus_now = true;
+                                }
+                                if st.ytm_snapshot.now_playing.video_id != prev_vid
+                                    && let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing)
+                                {
+                                    st.ytm_store.record_recent_track(track);
+                                }
+                                st.sync_ytm_store_snapshot();
+                                let art_urls = st.ytm_snapshot.collect_artwork_urls(8);
+                                (st.ytm_snapshot.clone(), art_urls, focus_now)
                             };
+                            if should_focus {
+                                app.ytm_auth.focus_ui_window();
+                            }
                             let _ = app.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+                            request_ytm_artwork_urls(&app, art_urls);
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
@@ -2392,9 +3298,116 @@ async fn run_ytm_ws_client(
         let mut st = app.state.lock().expect("bridge state lock");
         st.ytm_clients = st.ytm_clients.saturating_sub(1);
         st.ytm_snapshot.connected = st.ytm_clients > 0;
+        st.ytm_snapshot.has_saved_profile = app.ytm_auth.has_saved_profile();
+        if !st.ytm_snapshot.connected {
+            st.ytm_snapshot.signed_in = false;
+            st.ytm_snapshot.account_name.clear();
+            st.ytm_snapshot.source_label = "YouTube Music Catalog".to_string();
+        }
         RuntimeUiEvent::YtmUpdated(st.ytm_snapshot.clone())
     };
     let _ = app.ui_events_tx.send(snap_ev);
+}
+
+fn request_ytm_artwork_urls(app: &BridgeAppState, urls: Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut uncached = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
+            continue;
+        }
+        if let Some(hit) = app.ytm_artwork.get(&trimmed) {
+            {
+                let mut st = app.state.lock().expect("bridge state lock");
+                if st.ytm_snapshot.now_playing.artwork_url == hit.url {
+                    st.ytm_snapshot.now_playing.accent_rgb = hit.accent_rgb;
+                }
+            }
+            let _ = app.ui_events_tx.send(RuntimeUiEvent::YtmArtworkReady {
+                url: hit.url,
+                width: hit.width,
+                height: hit.height,
+                rgba: hit.rgba,
+                accent_rgb: hit.accent_rgb,
+            });
+        } else if uncached.len() < 10 {
+            uncached.push(trimmed);
+        }
+    }
+
+    for url in uncached {
+        let inner = app.clone();
+        app.rt.spawn(async move {
+            let Some(art) =
+                ytm_api::fetch_artwork(&inner.http_client, &inner.ytm_artwork, &url, 256).await
+            else {
+                return;
+            };
+            {
+                let mut st = inner.state.lock().expect("bridge state lock");
+                if st.ytm_snapshot.now_playing.artwork_url == art.url {
+                    st.ytm_snapshot.now_playing.accent_rgb = art.accent_rgb;
+                }
+            }
+            let _ = inner.ui_events_tx.send(RuntimeUiEvent::YtmArtworkReady {
+                url: art.url,
+                width: art.width,
+                height: art.height,
+                rgba: art.rgba,
+                accent_rgb: art.accent_rgb,
+            });
+        });
+    }
+}
+
+fn spawn_ytm_radio_inner(app: &BridgeAppState, video_id: String) {
+    let req_seq = {
+        let mut st = app.state.lock().expect("bridge state lock");
+        st.ytm_radio_seq = st.ytm_radio_seq.wrapping_add(1);
+        st.ytm_radio_seq
+    };
+    let inner = app.clone();
+    app.rt.spawn(async move {
+        let radio = ytm_api::fetch_radio_queue(&inner.http_client, &video_id).await;
+        if radio.is_empty() {
+            return;
+        }
+        let (snap, urls) = {
+            let mut st = inner.state.lock().expect("bridge state lock");
+            if st.ytm_radio_seq != req_seq {
+                return;
+            }
+            if let Some(first) = radio.first()
+                && first.id == st.ytm_snapshot.now_playing.video_id
+            {
+                if st.ytm_snapshot.now_playing.album.is_empty() {
+                    st.ytm_snapshot.now_playing.album = first.album.clone();
+                }
+                if first.duration_sec > 0 && st.ytm_snapshot.now_playing.duration_sec == 0 {
+                    st.ytm_snapshot.now_playing.duration_sec = first.duration_sec;
+                }
+                if !first.artwork_url.is_empty() {
+                    st.ytm_snapshot.now_playing.artwork_url = first.artwork_url.clone();
+                }
+            }
+            let radio_title = st.ytm_snapshot.now_playing.title.clone();
+            if !radio_title.is_empty() {
+                st.ytm_snapshot.now_playing.playlist = format!("Radio · {radio_title}");
+            }
+            let cur_vid = st.ytm_snapshot.now_playing.video_id.clone();
+            st.ytm_snapshot.active_queue_index = radio
+                .iter()
+                .position(|t| t.id == cur_vid)
+                .unwrap_or(0);
+            st.ytm_snapshot.queue = radio;
+            st.sync_ytm_store_snapshot();
+            let urls = st.ytm_snapshot.collect_artwork_urls(8);
+            (st.ytm_snapshot.clone(), urls)
+        };
+        let _ = inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+        request_ytm_artwork_urls(&inner, urls);
+    });
 }
 
 fn tile_style_for_state(layer: MapLayer, dark: bool) -> TileStyle {
@@ -2509,9 +3522,19 @@ pub fn start(rt: &tokio::runtime::Handle, cfg: BridgeConfig) -> RuntimeHandle {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
+    let mut auth_cfg = YtmAuthConfig::default();
+    auth_cfg.profile_dir = cfg.chromium_profile_dir.clone();
+    let ytm_auth = YtmAuthManager::new(auth_cfg);
+
     let mut init_bridge_state = BridgeState::new(pmtiles_files);
     init_bridge_state.places = PlacesStore::load_or_default(&cfg.places_path);
+    init_bridge_state.ytm_store = YtmLibraryStore::load_or_default(&cfg.ytm_store_path);
+    init_bridge_state.ytm_snapshot.has_saved_profile = ytm_auth.has_saved_profile();
+    init_bridge_state.sync_ytm_store_snapshot();
     init_bridge_state.latest_gps = init_gps;
+
+    let navidrome = NavidromeConfig::from_env();
+    let ytm_audio = StandaloneAudioPlayer::new(navidrome.clone());
 
     let app = BridgeAppState {
         cfg: cfg.clone(),
@@ -2527,7 +3550,99 @@ pub fn start(rt: &tokio::runtime::Handle, cfg: BridgeConfig) -> RuntimeHandle {
         mock_cmd_tx,
         preview: PreviewBridge::default(),
         tts: TtsSpeaker::new(),
+        ytm_artwork: Arc::new(ArtworkCache::default()),
+        ytm_audio,
+        ytm_auth,
+        navidrome: navidrome.clone(),
     };
+
+    // Prefetch initial YouTube Music covers asynchronously so album art pops in right away.
+    {
+        let urls = app
+            .state
+            .lock()
+            .expect("bridge state lock")
+            .ytm_snapshot
+            .collect_artwork_urls(10);
+        request_ytm_artwork_urls(&app, urls);
+    }
+
+    // Load Navidrome / Subsonic playlists if GX470_NAVIDROME_URL is configured.
+    if let Some(nav_cfg) = navidrome {
+        let app_nav = app.clone();
+        rt.spawn(async move {
+            let Ok(nav_playlists) = ytm_audio::subsonic_playlists(&app_nav.http_client, &nav_cfg).await
+            else {
+                return;
+            };
+            if nav_playlists.is_empty() {
+                return;
+            }
+            let (snap, urls) = {
+                let mut st = app_nav.state.lock().expect("bridge state lock");
+                for pl in nav_playlists.into_iter().rev() {
+                    if !st.ytm_base_playlists.iter().any(|p| p.id == pl.id) {
+                        st.ytm_base_playlists.insert(0, pl);
+                    }
+                }
+                st.sync_ytm_store_snapshot();
+                let urls = st.ytm_snapshot.collect_artwork_urls(10);
+                (st.ytm_snapshot.clone(), urls)
+            };
+            let _ = app_nav.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
+            request_ytm_artwork_urls(&app_nav, urls);
+        });
+    }
+
+    // 1 Hz YTM playback ticker for standalone/offline mode.
+    let app_for_ytm_tick = app.clone();
+    rt.spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.tick().await;
+        let mut last_art_url = String::new();
+        loop {
+            interval.tick().await;
+            let update = {
+                let mut st = app_for_ytm_tick.state.lock().expect("bridge state lock");
+                if st.ytm_clients == 0 {
+                    let prev_vid = st.ytm_snapshot.now_playing.video_id.clone();
+                    let prev_playing = st.ytm_snapshot.now_playing.playing;
+                    if st.ytm_snapshot.tick_one_second() {
+                        let track_changed = st.ytm_snapshot.now_playing.video_id != prev_vid;
+                        let play_changed = st.ytm_snapshot.now_playing.playing != prev_playing;
+                        if track_changed
+                            && let Some(track) = now_playing_to_track(&st.ytm_snapshot.now_playing)
+                        {
+                            st.ytm_store.record_recent_track(track);
+                            st.sync_ytm_store_snapshot();
+                        }
+                        let urls = if st.ytm_snapshot.now_playing.artwork_url != last_art_url {
+                            last_art_url = st.ytm_snapshot.now_playing.artwork_url.clone();
+                            st.ytm_snapshot.collect_artwork_urls(8)
+                        } else {
+                            Vec::new()
+                        };
+                        Some((st.ytm_snapshot.clone(), urls, track_changed, play_changed))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((snap, urls, track_changed, play_changed)) = update {
+                let _ = app_for_ytm_tick
+                    .ui_events_tx
+                    .send(RuntimeUiEvent::YtmUpdated(snap));
+                if !urls.is_empty() {
+                    request_ytm_artwork_urls(&app_for_ytm_tick, urls);
+                }
+                if track_changed || play_changed {
+                    sync_audio_for_state(&app_for_ytm_tick, track_changed);
+                }
+            }
+        }
+    });
 
     // Spawn gpsd reader / mock loop.
     let gpsd_cfg = GpsdConfig {
