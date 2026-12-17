@@ -301,13 +301,19 @@ export component Gx470HomeView inherits Rectangle {
                             border-color: GxTheme.hairline;
                             clip: true;
 
+                            if root.use-ytm && Gx470YtmState.has-artwork: Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: Gx470YtmState.artwork;
+                                image-fit: cover;
+                            }
                             if root.has-artwork && !root.use-ytm: Image {
                                 width: parent.width;
                                 height: parent.height;
                                 source: root.artwork;
                                 image-fit: cover;
                             }
-                            if !root.has-artwork || root.use-ytm: Image {
+                            if (root.use-ytm && !Gx470YtmState.has-artwork) || (!root.use-ytm && !root.has-artwork): Image {
                                 width: 24px;
                                 height: 24px;
                                 x: (parent.width - self.width) / 2;

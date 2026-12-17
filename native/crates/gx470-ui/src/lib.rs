@@ -310,6 +310,7 @@ pub(crate) fn apply_gx_theme(ui: &AppWindow, dark: bool) {
     ui.global::<GxTheme>().set_dark(dark);
     sync_livi_theme(ui, dark);
     runtime_ui::notify_theme(dark);
+    runtime_ui::refresh_ytm_theme(ui);
 }
 
 fn rgb_or(c: Option<[u8; 3]>, fallback: [u8; 3]) -> Color {

@@ -4,6 +4,7 @@
 import { GxTheme } from "theme.slint";
 import { Gx470State } from "gx470_state.slint";
 import { Gx470MapState } from "gx470_map.slint";
+import { GxKeyboardPanel } from "gx470_keyboard.slint";
 import { Page, PhoneState } from "../../livi-ui/ui/nav.slint";
 
 component ClimateTile inherits Rectangle {
@@ -206,9 +207,16 @@ export component Gx470ClimateDock inherits Rectangle {
     in property <Page> active-page;
     in property <PhoneState> phone;
     in property <bool> transparent-backdrop: false;
+    in property <bool> keyboard-mode: false;
+    in property <bool> keyboard-has-query: false;
+    in property <length> viewport-height: 960px;
+    out property <length> desired-keyboard-height: kb-panel.height + 16px;
     callback select-page(Page);
     callback select-home();
     callback select-map();
+    callback keyboard-type-char(string);
+    callback keyboard-clear();
+    callback keyboard-dismiss();
 
     property <int> active-nav-index: Gx470State.show-home ? 0
         : (Gx470State.show-map ? 1
@@ -230,9 +238,11 @@ export component Gx470ClimateDock inherits Rectangle {
         border-radius: 22px;
         background: root.transparent-backdrop ? GxTheme.floating-bg : GxTheme.dock-bg;
         border-width: 1px;
-        border-color: (Gx470State.ac-power && (Gx470State.front-defrost || Gx470State.rear-defrost))
-            ? GxTheme.heat-border
-            : ((Gx470State.ac-power && Gx470State.ac-on) ? GxTheme.cool-border : GxTheme.hairline-strong);
+        border-color: root.keyboard-mode
+            ? GxTheme.hairline-strong
+            : ((Gx470State.ac-power && (Gx470State.front-defrost || Gx470State.rear-defrost))
+                ? GxTheme.heat-border
+                : ((Gx470State.ac-power && Gx470State.ac-on) ? GxTheme.cool-border : GxTheme.hairline-strong));
         clip: true;
         drop-shadow-blur: 24px;
         drop-shadow-offset-y: 8px;
@@ -250,7 +260,7 @@ export component Gx470ClimateDock inherits Rectangle {
             background: GxTheme.specular;
         }
 
-        VerticalLayout {
+        if !root.keyboard-mode: VerticalLayout {
             spacing: 0px;
 
             // Animated Expandable Climate Drawer (116px -> 0px)
@@ -576,6 +586,19 @@ export component Gx470ClimateDock inherits Rectangle {
                     }
                 }
             }
+        }
+
+        kb-panel := GxKeyboardPanel {
+            visible: root.keyboard-mode;
+            embedded: true;
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            viewport-height: root.viewport-height;
+            has-query: root.keyboard-has-query;
+            type-char(ch) => { root.keyboard-type-char(ch); }
+            clear-clicked => { root.keyboard-clear(); }
+            dismiss-clicked => { root.keyboard-dismiss(); }
         }
     }
 }

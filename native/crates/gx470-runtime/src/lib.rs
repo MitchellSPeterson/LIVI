@@ -9,6 +9,10 @@ pub mod routing;
 pub mod tiles;
 pub mod voice;
 pub mod ytm;
+pub mod ytm_api;
+pub mod ytm_audio;
+pub mod ytm_auth;
+pub mod ytm_store;
 
 #[cfg(test)]
 mod tests {
@@ -42,7 +46,18 @@ mod tests {
     use crate::voice::{
         TtsSpeaker, VoiceIntent, VoiceMode, VoicePromptEngine, VoiceUrgency, parse_voice_intent,
     };
-    use crate::ytm::{YtmCommand, YtmSnapshot};
+    use crate::ytm::{YtmCommand, YtmPlaylist, YtmRepeatMode, YtmSnapshot, YtmTrack};
+    use crate::ytm_api::{
+        ArtworkCache, dominant_accent_rgb, parse_innertube_playlist_search,
+        parse_innertube_playlist_tracks, parse_innertube_radio_queue,
+        parse_innertube_song_search, parse_innertube_suggestions, upgrade_artwork_url,
+    };
+    use crate::ytm_audio::{
+        NavidromeConfig, StandaloneAudioPlayer, parse_subsonic_playlist_tracks,
+        parse_subsonic_playlists, parse_subsonic_search,
+    };
+    use crate::ytm_auth::{YtmAuthConfig, YtmAuthManager};
+    use crate::ytm_store::YtmLibraryStore;
 
     #[test]
     fn parses_gpsd_tpv_and_sky_reports() {
@@ -132,7 +147,7 @@ mod tests {
             query: "Resonance".into(),
         });
         assert_eq!(snap.search_results.len(), 1);
-        assert_eq!(snap.search_results[0].id, "ytm-4");
+        assert_eq!(snap.search_results[0].id, "8GW6sLrK40k");
 
         snap.apply_local_command(&YtmCommand::PlayPlaylist {
             id: "overland-mix".into(),
@@ -187,6 +202,10 @@ mod tests {
             mock_cmd_tx: mpsc::unbounded_channel().0,
             preview: PreviewBridge::default(),
             tts: TtsSpeaker::disabled(),
+            ytm_artwork: Arc::new(ArtworkCache::default()),
+            ytm_audio: StandaloneAudioPlayer::new(None),
+            ytm_auth: YtmAuthManager::new(YtmAuthConfig::default()),
+            navidrome: None,
         }
     }
 
@@ -1415,5 +1434,658 @@ mod tests {
         assert!(keys.len() <= 48);
         let unique: std::collections::HashSet<_> = keys.iter().copied().collect();
         assert_eq!(unique.len(), keys.len());
+    }
+
+    #[test]
+    fn ytm_upgrade_artwork_url_normalizes_google_and_ytimg() {
+        assert_eq!(
+            upgrade_artwork_url(
+                "https://yt3.googleusercontent.com/abc123=w120-h120-l90-rj",
+                544
+            ),
+            "https://yt3.googleusercontent.com/abc123=w544-h544-l90-rj"
+        );
+        assert_eq!(
+            upgrade_artwork_url("https://lh3.googleusercontent.com/xyz=s64-c-mo", 256),
+            "https://lh3.googleusercontent.com/xyz=s256-c-l90-rj"
+        );
+        assert_eq!(
+            upgrade_artwork_url(
+                "https://i.ytimg.com/vi/K8v_DaCcORQ/hqdefault.jpg?sqp=-oaymwE",
+                256
+            ),
+            "https://i.ytimg.com/vi/K8v_DaCcORQ/hqdefault.jpg"
+        );
+        assert_eq!(upgrade_artwork_url("   ", 256), "");
+    }
+
+    #[test]
+    fn ytm_dominant_accent_extracts_vibrant_color_and_falls_back_for_grey() {
+        let w = 24u32;
+        let h = 24u32;
+        let mut orange = Vec::with_capacity((w * h * 4) as usize);
+        let mut grey = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            orange.extend_from_slice(&[215, 92, 34, 255]);
+            grey.extend_from_slice(&[90, 92, 95, 255]);
+        }
+        let vibrant = dominant_accent_rgb(&orange, w, h);
+        assert!(vibrant[0] > 170 && vibrant[0] > vibrant[1] && vibrant[1] > vibrant[2]);
+        let neutral = dominant_accent_rgb(&grey, w, h);
+        assert_eq!(neutral, [200, 169, 126]);
+    }
+
+    #[test]
+    fn ytm_parses_innertube_search_suggestions_radio_and_playlist_browse() {
+        let song_json = serde_json::json!({
+            "contents": {
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": "K8v_DaCcORQ" },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "Midnight City"}] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "M83 • Hurry Up, We're Dreaming • 4:04"}] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "808M plays"}] } } }
+                    ],
+                    "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                        { "url": "https://yt3.googleusercontent.com/art=w120-h120-l90-rj" }
+                    ] } } }
+                }
+            }
+        });
+        let songs = parse_innertube_song_search(&song_json);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, "K8v_DaCcORQ");
+        assert_eq!(songs[0].title, "Midnight City");
+        assert_eq!(songs[0].artist, "M83");
+        assert_eq!(songs[0].album, "Hurry Up, We're Dreaming");
+        assert_eq!(songs[0].duration_sec, 244);
+        assert!(songs[0].artwork_url.contains("w544-h544-l90-rj"));
+
+        let sug_json = serde_json::json!({
+            "contents": [
+                { "searchSuggestionRenderer": { "suggestion": { "runs": [{"text": "midnight"}, {"text": " city"}] } } },
+                { "searchSuggestionRenderer": { "suggestion": { "runs": [{"text": "Midnight City"}] } } },
+                { "searchSuggestionRenderer": { "suggestion": { "runs": [{"text": "midnight city m83"}] } } }
+            ]
+        });
+        let sugs = parse_innertube_suggestions(&sug_json);
+        assert_eq!(sugs, vec!["midnight city", "midnight city m83"]);
+
+        let radio_json = serde_json::json!({
+            "contents": [
+                {
+                    "playlistPanelVideoRenderer": {
+                        "videoId": "oEEI6wDOKks",
+                        "title": { "runs": [{"text": "My Tears Are Becoming a Sea"}] },
+                        "longBylineText": { "runs": [{"text": "M83 • Hurry Up, We're Dreaming • 2011"}] },
+                        "lengthText": { "runs": [{"text": "2:32"}] },
+                        "thumbnail": { "thumbnails": [{"url": "https://yt3.googleusercontent.com/r1=w120-h120-l90-rj"}] }
+                    }
+                }
+            ]
+        });
+        let radio = parse_innertube_radio_queue(&radio_json);
+        assert_eq!(radio.len(), 1);
+        assert_eq!(radio[0].id, "oEEI6wDOKks");
+        assert_eq!(radio[0].duration_sec, 152);
+
+        let pl_search_json = serde_json::json!({
+            "contents": {
+                "musicResponsiveListItemRenderer": {
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL123" } },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "Late Night Drive"}] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "Synthwave · 28K views"}] } } }
+                    ],
+                    "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [{"url": "https://i.ytimg.com/vi/abc/hqdefault.jpg?sqp=-o"}] } } }
+                }
+            }
+        });
+        let pls = parse_innertube_playlist_search(&pl_search_json);
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].id, "PL123");
+        assert_eq!(pls[0].browse_id, "VLPL123");
+        assert_eq!(pls[0].artwork_url, "https://i.ytimg.com/vi/abc/hqdefault.jpg");
+
+        let pl_tracks_json = serde_json::json!({
+            "contents": {
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": { "videoId": "85Z4NGO1lk8" },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "Release"}] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "Adieu Aru"}] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{"text": "Release"}] } } }
+                    ],
+                    "fixedColumns": [
+                        { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{"text": "3:41"}] } } }
+                    ]
+                }
+            }
+        });
+        let tracks = parse_innertube_playlist_tracks(&pl_tracks_json);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].duration_sec, 221);
+        assert_eq!(tracks[0].artist, "Adieu Aru");
+    }
+
+    #[test]
+    fn ytm_local_playback_shuffle_repeat_like_and_one_second_tick() {
+        let mut snap = YtmSnapshot::demo_default();
+        assert!(!snap.now_playing.shuffle);
+        snap.apply_local_command(&YtmCommand::ToggleShuffle);
+        assert!(snap.now_playing.shuffle);
+
+        snap.apply_local_command(&YtmCommand::CycleRepeat);
+        assert_eq!(snap.now_playing.repeat_mode, YtmRepeatMode::All);
+        snap.apply_local_command(&YtmCommand::CycleRepeat);
+        assert_eq!(snap.now_playing.repeat_mode, YtmRepeatMode::One);
+
+        let before_like = snap.now_playing.liked;
+        snap.apply_local_command(&YtmCommand::ToggleLike);
+        assert_ne!(snap.now_playing.liked, before_like);
+        assert_eq!(snap.queue[0].liked, snap.now_playing.liked);
+
+        snap.apply_local_command(&YtmCommand::PlayPause);
+        assert!(snap.now_playing.playing);
+        snap.now_playing.elapsed_sec = snap.now_playing.duration_sec - 1;
+        assert!(snap.tick_one_second());
+        // RepeatOne loops back to 0 without changing track
+        assert_eq!(snap.now_playing.elapsed_sec, 0);
+        assert_eq!(snap.active_queue_index, 0);
+
+        // RepeatOff at last track advances or stops cleanly
+        snap.apply_local_command(&YtmCommand::CycleRepeat);
+        assert_eq!(snap.now_playing.repeat_mode, YtmRepeatMode::Off);
+        snap.apply_local_command(&YtmCommand::ToggleShuffle);
+        assert!(!snap.now_playing.shuffle);
+        let last = snap.queue.len() - 1;
+        snap.apply_local_command(&YtmCommand::PlayQueueIndex { index: last });
+        snap.now_playing.elapsed_sec = snap.now_playing.duration_sec - 1;
+        assert!(snap.tick_one_second());
+        assert!(!snap.now_playing.playing);
+        assert_eq!(snap.now_playing.elapsed_sec, snap.now_playing.duration_sec);
+    }
+
+    #[test]
+    fn voice_intent_parser_handles_music_commands_without_breaking_nav() {
+        assert_eq!(
+            parse_voice_intent("play Midnight City"),
+            Some(VoiceIntent::MusicPlayQuery("Midnight City".into()))
+        );
+        assert_eq!(
+            parse_voice_intent("Hey Car, put on Khruangbin"),
+            Some(VoiceIntent::MusicPlayQuery("Khruangbin".into()))
+        );
+        assert_eq!(parse_voice_intent("pause music"), Some(VoiceIntent::MusicPause));
+        assert_eq!(parse_voice_intent("resume"), Some(VoiceIntent::MusicResume));
+        assert_eq!(parse_voice_intent("next song"), Some(VoiceIntent::MusicNext));
+        assert_eq!(parse_voice_intent("previous track"), Some(VoiceIntent::MusicPrev));
+        assert_eq!(parse_voice_intent("shuffle on"), Some(VoiceIntent::MusicSetShuffle(true)));
+        assert_eq!(parse_voice_intent("turn off shuffle"), Some(VoiceIntent::MusicSetShuffle(false)));
+        assert_eq!(parse_voice_intent("like this song"), Some(VoiceIntent::MusicLike));
+        assert_eq!(parse_voice_intent("start radio"), Some(VoiceIntent::MusicStartRadio));
+        assert_eq!(parse_voice_intent("play radio"), Some(VoiceIntent::MusicStartRadio));
+
+        // Existing navigation intents remain intact
+        assert_eq!(parse_voice_intent("stop"), Some(VoiceIntent::CancelRoute));
+        assert_eq!(parse_voice_intent("cancel navigation"), Some(VoiceIntent::CancelRoute));
+        assert_eq!(parse_voice_intent("navigate home"), Some(VoiceIntent::NavigateHome));
+        assert_eq!(
+            parse_voice_intent("navigate to Boulder Bookstore"),
+            Some(VoiceIntent::NavigateTo("Boulder Bookstore".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn ytm_ws_roundtrip_preserves_accent_and_syncs_extended_fields() {
+        let app = make_test_app(std::env::temp_dir().join("gx470-ytm-ws-test"));
+        {
+            let mut st = app.state.lock().expect("state lock");
+            st.ytm_snapshot.now_playing.accent_rgb = [165, 57, 85];
+        }
+        let mut ui_rx = app.ui_events_tx.subscribe();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let ws_app = app.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_ws_stream(stream, ws_app.clone()));
+            }
+        });
+
+        let (mut ytm_ws, _) = connect_async(format!("ws://{addr}/ws/ytm"))
+            .await
+            .expect("ytm ws connect");
+
+        // Server asks extension to sync on connect
+        let init_cmd = ytm_ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(init_cmd.contains("requestSync"));
+
+        // Send StateSync matching current artwork_url with liked/shuffle/repeat fields
+        let payload = serde_json::json!({
+            "type": "stateSync",
+            "nowPlaying": {
+                "videoId": "K8v_DaCcORQ",
+                "title": "Midnight City",
+                "artist": "M83",
+                "album": "Hurry Up, We're Dreaming",
+                "playlist": "",
+                "artworkUrl": "https://i.ytimg.com/vi/K8v_DaCcORQ/hqdefault.jpg",
+                "playing": true,
+                "elapsedSec": 45,
+                "durationSec": 244,
+                "liked": true,
+                "shuffle": true,
+                "repeatMode": "all"
+            },
+            "playlists": [],
+            "queue": [],
+            "activeQueueIndex": 0
+        });
+        ytm_ws
+            .send(Message::text(payload.to_string()))
+            .await
+            .unwrap();
+
+        let mut synced = None;
+        for _ in 0..10 {
+            if let Ok(Ok(RuntimeUiEvent::YtmUpdated(snap))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), ui_rx.recv()).await
+                && snap.now_playing.playing
+                && snap.connected
+            {
+                synced = Some(snap);
+                break;
+            }
+        }
+        let synced = synced.expect("expected synced YTM state");
+        assert_eq!(synced.source_label, "Live Bridge");
+        assert_eq!(synced.now_playing.accent_rgb, [165, 57, 85]);
+        assert_eq!(synced.now_playing.playlist, "Late Night Drive");
+        assert!(synced.now_playing.shuffle);
+        assert_eq!(synced.now_playing.repeat_mode, YtmRepeatMode::All);
+
+        // Verify new idempotent SetPlaying command serializes and arrives over WS
+        RuntimeHandle::from_app(app).send_ytm_command(YtmCommand::SetPlaying { playing: false });
+        let ws_cmd = tokio::time::timeout(std::time::Duration::from_millis(500), ytm_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert!(ws_cmd.contains("setPlaying"));
+        assert!(ws_cmd.contains("\"playing\":false"));
+
+        drop(ytm_ws);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ytm_library_store_persists_likes_pins_recents_and_searches_locally() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gx470-ytm-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let store_path = temp_dir.join("ytm_library.json");
+
+        let mut store = YtmLibraryStore::load_or_default(&store_path);
+        let custom_track = YtmTrack {
+            id: "test-vid-99".to_string(),
+            title: "Red Eyes".to_string(),
+            artist: "The War on Drugs".to_string(),
+            album: "Lost in the Dream".to_string(),
+            duration: "4:59".to_string(),
+            duration_sec: 299,
+            artwork_url: String::new(),
+            liked: false,
+        };
+        store.set_liked(&custom_track, true);
+        assert!(store.is_liked("test-vid-99"));
+
+        store.record_recent_track(custom_track.clone());
+        store.record_recent_search("War on Drugs");
+
+        let custom_pl = YtmPlaylist {
+            id: "pl-trail-mix".to_string(),
+            title: "Mountain Pass Mix".to_string(),
+            subtitle: "8 tracks • Custom".to_string(),
+            track_count: 8,
+            artwork_url: String::new(),
+            browse_id: "VLPLtrailmix".to_string(),
+            pinned: false,
+        };
+        assert!(store.toggle_pin_playlist(custom_pl.clone()));
+        assert!(store.is_pinned("pl-trail-mix", "VLPLtrailmix"));
+
+        // Reload fresh from disk and assert persistence
+        let reloaded = YtmLibraryStore::load_or_default(&store_path);
+        assert!(reloaded.is_liked("test-vid-99"));
+        assert!(reloaded.is_pinned("pl-trail-mix", "VLPLtrailmix"));
+        assert_eq!(reloaded.recent_tracks()[0].id, "test-vid-99");
+        assert_eq!(reloaded.recent_searches()[0], "War on Drugs");
+
+        let merged = reloaded.merged_playlists(&[custom_pl.clone()]);
+        assert_eq!(merged[0].id, "liked-songs");
+        assert!(merged.iter().any(|p| p.id == "pl-trail-mix" && p.pinned));
+        assert_eq!(
+            merged.iter().filter(|p| p.id == "pl-trail-mix").count(),
+            1,
+            "duplicate pinned playlist should be deduplicated"
+        );
+
+        let (found_tracks, found_playlists) = reloaded.search_local("mountain");
+        assert!(found_tracks.is_empty());
+        assert_eq!(found_playlists.len(), 1);
+        assert_eq!(found_playlists[0].title, "Mountain Pass Mix");
+
+        let (found_songs, _) = reloaded.search_local("red eyes");
+        assert_eq!(found_songs.len(), 1);
+        assert!(found_songs[0].liked);
+
+        // Toggle pin off and persist
+        let mut mut_store = reloaded;
+        assert!(!mut_store.toggle_pin_playlist(custom_pl));
+        let reloaded_again = YtmLibraryStore::load_or_default(&store_path);
+        assert!(!reloaded_again.is_pinned("pl-trail-mix", "VLPLtrailmix"));
+
+        // Check /api/ytm/library endpoint & test audio guard
+        assert!(StandaloneAudioPlayer::is_audio_disabled());
+        let app = make_test_app(temp_dir.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_http_router(app);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let (status, _, body) = raw_http_request(
+            addr,
+            &format!("GET /api/ytm/library HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["likedTracks"].is_array());
+        assert!(json["pinnedPlaylists"].is_array());
+        assert!(json["recentTracks"].is_array());
+        assert!(json["recentSearches"].is_array());
+        server.abort();
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn navidrome_subsonic_parsers_and_stream_urls_work() {
+        let cfg = NavidromeConfig::new("http://127.0.0.1:4533/", "mitchell", "s3cr&t");
+        assert_eq!(cfg.base_url, "http://127.0.0.1:4533");
+
+        let stream = cfg.stream_url("subsonic:tr-42");
+        assert!(stream.starts_with("http://127.0.0.1:4533/rest/stream.view?id=tr-42&"));
+        assert!(stream.contains("u=mitchell"));
+        assert!(stream.contains("p=s3cr%26t"));
+        assert!(stream.contains("c=gx470"));
+
+        let cover = cfg.cover_art_url("al-77");
+        assert!(cover.starts_with("http://127.0.0.1:4533/rest/getCoverArt.view?id=al-77&size=512&"));
+
+        let search_json = br#"{
+          "subsonic-response": {
+            "status": "ok",
+            "searchResult3": {
+              "song": [
+                {
+                  "id": "tr-1",
+                  "title": "Texas Sun",
+                  "artist": "Khruangbin",
+                  "album": "Texas Sun",
+                  "duration": 252,
+                  "coverArt": "al-9"
+                },
+                {
+                  "id": 9001,
+                  "title": "Midnight Pass",
+                  "artist": "",
+                  "duration": 185
+                }
+              ]
+            }
+          }
+        }"#;
+        let songs = parse_subsonic_search(search_json, &cfg);
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].id, "subsonic:tr-1");
+        assert_eq!(songs[0].duration, "4:12");
+        assert!(songs[0].artwork_url.contains("/rest/getCoverArt.view?id=al-9"));
+        assert_eq!(songs[1].id, "subsonic:9001");
+        assert_eq!(songs[1].artist, "Unknown Artist");
+        assert_eq!(songs[1].artwork_url, "");
+
+        let playlists_json = br#"{
+          "subsonic-response": {
+            "status": "ok",
+            "playlists": {
+              "playlist": [
+                {
+                  "id": "pl-overland",
+                  "name": "Overland Classics",
+                  "songCount": 18,
+                  "owner": "mitchell",
+                  "coverArt": "pl-overland"
+                }
+              ]
+            }
+          }
+        }"#;
+        let playlists = parse_subsonic_playlists(playlists_json, &cfg);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "subsonic:pl-overland");
+        assert_eq!(playlists[0].browse_id, "subsonic:pl-overland");
+        assert_eq!(playlists[0].track_count, 18);
+        assert!(playlists[0].subtitle.contains("Navidrome (mitchell)"));
+
+        let playlist_tracks_json = br#"{
+          "subsonic-response": {
+            "status": "ok",
+            "playlist": {
+              "id": "pl-overland",
+              "entry": [
+                {
+                  "id": "tr-1",
+                  "title": "Texas Sun",
+                  "artist": "Khruangbin",
+                  "duration": 252
+                }
+              ]
+            }
+          }
+        }"#;
+        let pl_tracks = parse_subsonic_playlist_tracks(playlist_tracks_json, &cfg);
+        assert_eq!(pl_tracks.len(), 1);
+        assert_eq!(pl_tracks[0].title, "Texas Sun");
+
+        let failed_json = br#"{"subsonic-response":{"status":"failed"}}"#;
+        assert!(parse_subsonic_search(failed_json, &cfg).is_empty());
+        assert!(parse_subsonic_playlists(failed_json, &cfg).is_empty());
+    }
+
+    #[test]
+    fn ytm_auth_config_builds_signin_args_and_detects_saved_profile() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gx470-ytm-auth-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let profile_dir = temp_dir.join("chromium-profile");
+        let ext_dir = temp_dir.join("ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let cfg = YtmAuthConfig {
+            profile_dir: profile_dir.clone(),
+            extension_dir: ext_dir.clone(),
+            chromium_bin: None,
+        };
+        assert!(!cfg.has_saved_profile());
+
+        let signin_args = cfg.build_chromium_args(true);
+        assert!(signin_args.iter().any(|a| a == "--window-size=960,1280"));
+        assert!(signin_args
+            .iter()
+            .any(|a| a.starts_with("--app=https://accounts.google.com/ServiceLogin")));
+        assert!(signin_args
+            .iter()
+            .any(|a| a == &format!("--user-data-dir={}", profile_dir.display())));
+        assert!(signin_args
+            .iter()
+            .any(|a| a == &format!("--load-extension={}", ext_dir.display())));
+
+        let home_args = cfg.build_chromium_args(false);
+        assert!(!home_args.iter().any(|a| a.starts_with("--window-size=")));
+        assert!(home_args
+            .iter()
+            .any(|a| a == "--app=https://music.youtube.com"));
+
+        std::fs::create_dir_all(profile_dir.join("Default/Network")).unwrap();
+        std::fs::write(profile_dir.join("Default/Network/Cookies"), b"sqlite").unwrap();
+        assert!(cfg.has_saved_profile());
+
+        assert!(YtmAuthManager::is_launch_disabled());
+        let mgr = YtmAuthManager::new(cfg);
+        assert!(mgr.has_saved_profile());
+        assert!(mgr.launch_browser(true).is_ok());
+        mgr.clear_saved_profile().unwrap();
+        assert!(!mgr.has_saved_profile());
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn ytm_ws_auth_flow_updates_signed_in_and_clears_auth_in_progress() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gx470-ytm-ws-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let app = make_test_app(temp_dir.clone());
+        let router = build_http_router(app.clone());
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_server = tokio::spawn(async move {
+            let _ = axum::serve(http_listener, router).await;
+        });
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_app = app.clone();
+        let ws_server = tokio::spawn(async move {
+            while let Ok((stream, _)) = ws_listener.accept().await {
+                tokio::spawn(handle_ws_stream(stream, ws_app.clone()));
+            }
+        });
+
+        let (mut ytm_ws, _) = connect_async(format!("ws://{ws_addr}/ws/ytm"))
+            .await
+            .expect("ytm ws connect");
+        let _init_cmd = ytm_ws.next().await.unwrap().unwrap().into_text().unwrap();
+
+        // Trigger sign-in over HTTP endpoint -> WS receives openSignIn and authInProgress turns true
+        let (status, _, body) = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /api/ytm/auth/signin HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let snap_after_start: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snap_after_start["authInProgress"], true);
+
+        let ws_cmd = tokio::time::timeout(std::time::Duration::from_millis(500), ytm_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert!(ws_cmd.contains("openSignIn"));
+
+        // Send StateSync reporting successful Google sign-in
+        let mut ui_rx = app.ui_events_tx.subscribe();
+        let payload = serde_json::json!({
+            "type": "stateSync",
+            "nowPlaying": {
+                "videoId": "K8v_DaCcORQ",
+                "title": "Midnight City",
+                "artist": "M83",
+                "playing": true,
+                "elapsedSec": 12,
+                "durationSec": 244
+            },
+            "playlists": [],
+            "queue": [],
+            "activeQueueIndex": 0,
+            "signedIn": true,
+            "accountName": "Mitchell Peterson"
+        });
+        ytm_ws
+            .send(Message::text(payload.to_string()))
+            .await
+            .unwrap();
+
+        let mut synced = None;
+        for _ in 0..10 {
+            if let Ok(Ok(RuntimeUiEvent::YtmUpdated(snap))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), ui_rx.recv()).await
+                && snap.signed_in
+            {
+                synced = Some(snap);
+                break;
+            }
+        }
+        let synced = synced.expect("expected signedIn YtmUpdated event");
+        assert!(synced.signed_in);
+        assert!(!synced.auth_in_progress);
+        assert_eq!(synced.account_name, "Mitchell Peterson");
+        assert_eq!(synced.source_label, "Google Account");
+        assert_eq!(synced.auth_status, "Signed in as Mitchell Peterson");
+
+        // Trigger sign-out over HTTP endpoint
+        let (out_status, _, out_body) = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /api/ytm/auth/signout HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(out_status, 200);
+        let snap_after_out: serde_json::Value = serde_json::from_slice(&out_body).unwrap();
+        assert_eq!(snap_after_out["signedIn"], false);
+        assert_eq!(snap_after_out["accountName"], "");
+
+        let ws_signout = tokio::time::timeout(std::time::Duration::from_millis(500), ytm_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert!(ws_signout.contains("signOut"));
+
+        drop(ytm_ws);
+        ws_server.abort();
+        http_server.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }
