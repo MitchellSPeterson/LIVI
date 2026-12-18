@@ -88,6 +88,15 @@ pub enum VoiceIntent {
     MusicSetShuffle(bool),
     MusicLike,
     MusicStartRadio,
+    CallContact(String),
+    SendMessage {
+        recipient: String,
+        body: String,
+    },
+    ReadLatestMessage,
+    ReplyMessage(String),
+    AnswerCall,
+    EndCall,
 }
 
 const FILLER_PREFIXES: &[&str] = &[
@@ -137,6 +146,80 @@ fn strip_route_suffix(query: &str) -> String {
         }
     }
     q.trim().to_string()
+}
+
+fn split_voice_message(rest: &str) -> Option<(String, String)> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = trimmed.split_once(':') {
+        let recipient = left.trim().to_string();
+        let body = right.trim().to_string();
+        if !recipient.is_empty() && !body.is_empty() {
+            return Some((recipient, body));
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for sep in [" saying ", " that "] {
+        if let Some(idx) = lower.find(sep) {
+            let recipient = trimmed[..idx].trim().to_string();
+            let body = trimmed[idx + sep.len()..].trim().to_string();
+            if !recipient.is_empty() && !body.is_empty() {
+                return Some((recipient, body));
+            }
+        }
+    }
+
+    let first_char = trimmed.chars().next()?;
+    if first_char.is_ascii_digit() || first_char == '+' {
+        let bytes = trimmed.as_bytes();
+        let mut idx = 0usize;
+        let mut digit_count = 0usize;
+        let mut split_at = 0usize;
+        while idx < bytes.len() {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            let tok_start = idx;
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if tok_start >= idx {
+                break;
+            }
+            let tok = &trimmed[tok_start..idx];
+            let tok_digits: usize = tok.bytes().filter(u8::is_ascii_digit).count();
+            let phone_like = tok_digits > 0
+                && tok
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'(' | b')' | b'.'));
+            if !phone_like || (digit_count >= 7 && digit_count + tok_digits > 11) {
+                break;
+            }
+            digit_count += tok_digits;
+            split_at = idx;
+            if digit_count >= 10 {
+                break;
+            }
+        }
+        if split_at > 0 && split_at < trimmed.len() {
+            let recipient = trimmed[..split_at].trim().to_string();
+            let body = trimmed[split_at..].trim().to_string();
+            if !recipient.is_empty() && !body.is_empty() {
+                return Some((recipient, body));
+            }
+        }
+    }
+
+    let (first, rest_body) = trimmed.split_once(char::is_whitespace)?;
+    let recipient = first.trim().to_string();
+    let body = rest_body.trim().to_string();
+    if recipient.is_empty() || body.is_empty() {
+        None
+    } else {
+        Some((recipient, body))
+    }
 }
 
 /// Parses a natural-language voice transcript into a structured navigation intent.
@@ -210,7 +293,58 @@ pub fn parse_voice_intent(raw: &str) -> Option<VoiceIntent> {
         | "play similar songs" => {
             return Some(VoiceIntent::MusicStartRadio);
         }
+        "answer" | "answer call" | "accept call" | "pick up" | "pick up call" => {
+            return Some(VoiceIntent::AnswerCall);
+        }
+        "hang up" | "end call" | "decline call" | "reject call" | "end the call"
+        | "hang up the call" => {
+            return Some(VoiceIntent::EndCall);
+        }
+        "read my messages" | "read last message" | "read latest message" | "read text"
+        | "read message" | "read messages" | "read my text" | "check messages"
+        | "check my messages" => {
+            return Some(VoiceIntent::ReadLatestMessage);
+        }
         _ => {}
+    }
+
+    const REPLY_PREFIXES: &[&str] = &["reply to message ", "reply with ", "reply "];
+    for prefix in REPLY_PREFIXES {
+        if lower.starts_with(prefix) {
+            let body = cleaned[prefix.len()..].trim().to_string();
+            if !body.is_empty() {
+                return Some(VoiceIntent::ReplyMessage(body));
+            }
+        }
+    }
+
+    const TEXT_PREFIXES: &[&str] = &[
+        "send a text message to ",
+        "send text message to ",
+        "send a message to ",
+        "send message to ",
+        "send a text to ",
+        "send text to ",
+        "text message ",
+        "message ",
+        "text ",
+    ];
+    for prefix in TEXT_PREFIXES {
+        if lower.starts_with(prefix)
+            && let Some((recipient, body)) = split_voice_message(&cleaned[prefix.len()..])
+        {
+            return Some(VoiceIntent::SendMessage { recipient, body });
+        }
+    }
+
+    const CALL_PREFIXES: &[&str] = &["call ", "dial ", "phone ", "ring "];
+    for prefix in CALL_PREFIXES {
+        if lower.starts_with(prefix) {
+            let target = cleaned[prefix.len()..].trim().to_string();
+            if !target.is_empty() {
+                return Some(VoiceIntent::CallContact(target));
+            }
+        }
     }
 
     const MUSIC_PLAY_PREFIXES: &[&str] = &[

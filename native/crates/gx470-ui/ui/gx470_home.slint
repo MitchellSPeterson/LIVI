@@ -4,6 +4,7 @@
 import { GxTheme } from "theme.slint";
 import { Gx470State } from "gx470_state.slint";
 import { Gx470YtmState } from "gx470_ytm.slint";
+import { Gx470CommsState } from "gx470_comms.slint";
 import { Page, PhoneState } from "../../livi-ui/ui/nav.slint";
 
 component VitalCell inherits Rectangle {
@@ -51,14 +52,21 @@ component VitalCell inherits Rectangle {
     }
 }
 
-component QuickTile inherits Rectangle {
+component AppTile inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
     in property <image> icon;
+    in property <bool> use-chat-icon: false;
+    in property <color> tint-bg: GxTheme.surface-elevated;
+    in property <color> tint-border: GxTheme.hairline;
+    in property <color> tint-fg: GxTheme.text-primary;
+    in property <int> badge-count: 0;
+    in property <bool> status-dot: false;
+    in property <color> dot-color: GxTheme.accent-ok;
     callback clicked();
 
-    height: 66px;
-    border-radius: GxTheme.radius-md;
+    height: 98px;
+    border-radius: 16px;
     background: ta.pressed ? GxTheme.surface-pressed : GxTheme.surface;
     border-width: 1px;
     border-color: ta.pressed ? GxTheme.hairline-strong : GxTheme.hairline;
@@ -73,44 +81,91 @@ component QuickTile inherits Rectangle {
         background: GxTheme.specular;
     }
 
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
-        spacing: 12px;
+    if root.badge-count > 0: Rectangle {
+        x: parent.width - self.width - 9px;
+        y: 9px;
+        width: max(18px, badge-txt.preferred-width + 10px);
+        height: 18px;
+        border-radius: 9px;
+        background: GxTheme.accent-cool;
+
+        badge-txt := Text {
+            text: root.badge-count;
+            color: #ffffff;
+            font-size: 9.5px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.badge-count == 0 && root.status-dot: Rectangle {
+        x: parent.width - 15px;
+        y: 11px;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: root.dot-color;
+    }
+
+    VerticalLayout {
+        alignment: center;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 7px;
 
         Rectangle {
-            width: 36px;
-            height: 36px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 10px;
-            background: GxTheme.surface-elevated;
+            height: 42px;
 
-            Image {
-                width: 18px;
-                height: 18px;
+            Rectangle {
+                width: 42px;
+                height: 42px;
                 x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                source: root.icon;
-                colorize: GxTheme.text-primary;
+                y: 0px;
+                border-radius: 13px;
+                background: root.tint-bg;
+                border-width: 1px;
+                border-color: root.tint-border;
+
+                if !root.use-chat-icon: Image {
+                    width: 20px;
+                    height: 20px;
+                    x: 11px;
+                    y: 11px;
+                    source: root.icon;
+                    colorize: root.tint-fg;
+                }
+
+                if root.use-chat-icon: Path {
+                    width: 19px;
+                    height: 19px;
+                    x: 11.5px;
+                    y: 11.5px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: "M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H5.17L4 17.17V4h16v12z";
+                    fill: root.tint-fg;
+                }
             }
         }
 
         VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 2px;
+            spacing: 1px;
 
             Text {
                 text: root.title;
                 color: GxTheme.text-primary;
-                font-size: 13.5px;
+                font-size: 12.5px;
                 font-weight: 500;
+                horizontal-alignment: center;
+                overflow: elide;
             }
             Text {
                 text: root.subtitle;
                 color: GxTheme.text-muted;
-                font-size: 11px;
+                font-size: 10px;
                 font-weight: 400;
+                horizontal-alignment: center;
                 overflow: elide;
             }
         }
@@ -132,6 +187,7 @@ export component Gx470HomeView inherits Rectangle {
     in property <float> progress;
 
     callback open-page(Page);
+    callback open-comms(int);
     callback open-settings-path(string);
     callback play-pause();
     callback prev();
@@ -163,7 +219,7 @@ export component Gx470HomeView inherits Rectangle {
             padding-bottom: 12px;
             spacing: 12px;
 
-            // Row 1: Studio Hero Clock + Compact CarPlay/AA Card
+            // Row 1: Studio Hero Clock + Compact Devices Pill Card
             HorizontalLayout {
                 spacing: 12px;
                 height: 82px;
@@ -193,7 +249,7 @@ export component Gx470HomeView inherits Rectangle {
                     height: 76px;
                     y: 3px;
                     border-radius: GxTheme.radius-md;
-                    background: proj-ta.pressed ? GxTheme.surface-pressed : GxTheme.surface;
+                    background: dev-card-ta.pressed ? GxTheme.surface-pressed : GxTheme.surface;
                     border-width: 1px;
                     border-color: root.phone == PhoneState.streaming
                         ? GxTheme.ok-border
@@ -226,7 +282,7 @@ export component Gx470HomeView inherits Rectangle {
                                 height: 19px;
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
-                                source: @image-url("../../livi-ui/ui/icons/PhoneIphoneOutlined.svg");
+                                source: @image-url("../../livi-ui/ui/icons/BluetoothOutlined.svg");
                                 colorize: GxTheme.accent-cool-fg;
                             }
                         }
@@ -237,16 +293,14 @@ export component Gx470HomeView inherits Rectangle {
                             spacing: 2px;
 
                             Text {
-                                text: "CarPlay & AA";
+                                text: "Devices";
                                 color: GxTheme.text-primary;
                                 font-size: 14px;
                                 font-weight: 500;
                                 overflow: elide;
                             }
                             Text {
-                                text: root.phone == PhoneState.streaming
-                                    ? "Active"
-                                    : (root.phone == PhoneState.connected ? "Connecting…" : "Wireless Ready");
+                                text: root.phone != PhoneState.none ? "Phone Linked" : "CarPlay, AA & BT";
                                 color: GxTheme.text-secondary;
                                 font-size: 11px;
                                 font-weight: 400;
@@ -263,7 +317,7 @@ export component Gx470HomeView inherits Rectangle {
                         }
                     }
 
-                    proj-ta := TouchArea { clicked => { root.open-page(Page.projection); } }
+                    dev-card-ta := TouchArea { clicked => { root.open-settings-path("devices"); } }
                 }
             }
 
@@ -549,42 +603,91 @@ export component Gx470HomeView inherits Rectangle {
                 }
             }
 
-            // Row 4: 2x2 Quick Access Grid
+            // Row 4: Scalable Apps Section (Messages, Phone, CarPlay/AA, Camera, Audio EQ, Settings)
             VerticalLayout {
-                spacing: 10px;
+                spacing: 8px;
+
+                Text {
+                    text: "APPS";
+                    color: GxTheme.text-muted;
+                    font-size: 10px;
+                    font-weight: 600;
+                    letter-spacing: 1.4px;
+                }
 
                 HorizontalLayout {
                     spacing: 10px;
-                    QuickTile {
+                    AppTile {
                         horizontal-stretch: 1;
-                        title: "Devices";
-                        subtitle: "CarPlay, AA & BT";
-                        icon: @image-url("../../livi-ui/ui/icons/BluetoothOutlined.svg");
-                        clicked => { root.open-settings-path("devices"); }
+                        title: "Messages";
+                        subtitle: Gx470CommsState.unread-total > 0
+                            ? (Gx470CommsState.unread-total + " unread")
+                            : "SMS & RCS";
+                        use-chat-icon: true;
+                        tint-bg: GxTheme.cool-soft;
+                        tint-border: GxTheme.cool-border;
+                        tint-fg: GxTheme.accent-cool-fg;
+                        badge-count: Gx470CommsState.unread-total;
+                        clicked => { root.open-comms(0); }
                     }
-                    QuickTile {
+                    AppTile {
                         horizontal-stretch: 1;
-                        title: "Audio EQ";
-                        subtitle: "DSP & Balance";
-                        icon: @image-url("../../livi-ui/ui/icons/EqualizerOutlined.svg");
-                        clicked => { root.open-settings-path("audio/eq"); }
+                        title: "Phone";
+                        subtitle: Gx470CommsState.call-phase > 0 ? "In Call" : "Calls & Dialer";
+                        icon: @image-url("../../livi-ui/ui/icons/CallOutlined.svg");
+                        tint-bg: GxTheme.ok-soft;
+                        tint-border: GxTheme.ok-border;
+                        tint-fg: GxTheme.accent-ok;
+                        status-dot: Gx470CommsState.call-phase > 0;
+                        dot-color: GxTheme.accent-ok;
+                        clicked => { root.open-comms(1); }
+                    }
+                    AppTile {
+                        horizontal-stretch: 1;
+                        title: "CarPlay / AA";
+                        subtitle: root.phone == PhoneState.streaming
+                            ? "Active"
+                            : (root.phone == PhoneState.connected ? "Connecting…" : "Projection");
+                        icon: @image-url("../../livi-ui/ui/icons/PhoneIphoneOutlined.svg");
+                        tint-bg: GxTheme.cool-soft;
+                        tint-border: GxTheme.cool-border;
+                        tint-fg: GxTheme.accent-cool-fg;
+                        status-dot: root.phone != PhoneState.none;
+                        dot-color: root.phone == PhoneState.streaming ? GxTheme.accent-ok : GxTheme.accent-cool;
+                        clicked => { root.open-page(Page.projection); }
                     }
                 }
 
                 HorizontalLayout {
                     spacing: 10px;
-                    QuickTile {
+                    AppTile {
                         horizontal-stretch: 1;
-                        title: "Rear Camera";
-                        subtitle: "Feed & Guidelines";
+                        title: "Camera";
+                        subtitle: "Rear Feed";
                         icon: @image-url("../../livi-ui/ui/icons/CameraAltOutlined.svg");
+                        tint-bg: GxTheme.accent-warm-soft;
+                        tint-border: GxTheme.accent-warm-mid;
+                        tint-fg: GxTheme.accent-warm;
                         clicked => { root.open-page(Page.camera); }
                     }
-                    QuickTile {
+                    AppTile {
+                        horizontal-stretch: 1;
+                        title: "Audio EQ";
+                        subtitle: "DSP & Tone";
+                        icon: @image-url("../../livi-ui/ui/icons/EqualizerOutlined.svg");
+                        tint-bg: GxTheme.accent-warm-soft;
+                        tint-border: GxTheme.accent-warm-mid;
+                        tint-fg: GxTheme.accent-warm;
+                        clicked => { root.open-settings-path("audio/eq"); }
+                    }
+                    AppTile {
                         horizontal-stretch: 1;
                         title: "Settings";
-                        subtitle: "Display & System";
+                        subtitle: "System & Auth";
                         icon: @image-url("../../livi-ui/ui/icons/SettingsOutlined.svg");
+                        tint-bg: GxTheme.surface-elevated;
+                        tint-border: GxTheme.hairline-strong;
+                        tint-fg: GxTheme.text-primary;
                         clicked => { root.open-page(Page.settings); }
                     }
                 }

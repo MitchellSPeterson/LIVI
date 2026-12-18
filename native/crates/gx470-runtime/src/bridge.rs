@@ -25,6 +25,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response as WsResponse};
 use tracing::{debug, info, warn};
 
+use crate::comms::{CommsSnapshot, CommsStore, MessageDelivery, MessageTransport};
+use crate::comms_bridge::{self, CallControlAction};
 use crate::gpsd::{GpsFix, GpsdConfig, MockDriver, MockDriverCmd, MockRouteTrack, run_gpsd_loop};
 use crate::map_state::{
     ActiveRoute, DroppedPin, MapClientEvent, MapCommand, MapLayer, QueuedDestination,
@@ -342,6 +344,7 @@ pub enum RuntimeUiEvent {
         rgba: Vec<u8>,
         accent_rgb: [u8; 3],
     },
+    CommsUpdated(CommsSnapshot),
 }
 
 #[derive(Debug)]
@@ -369,6 +372,7 @@ pub struct BridgeState {
     pub ytm_snapshot: YtmSnapshot,
     pub ytm_base_playlists: Vec<YtmPlaylist>,
     pub ytm_store: YtmLibraryStore,
+    pub comms: CommsStore,
     pub pmtiles_files: Vec<String>,
     pub places: PlacesStore,
     pub dropped_pin: Option<DroppedPin>,
@@ -406,6 +410,7 @@ impl BridgeState {
             ytm_snapshot,
             ytm_base_playlists,
             ytm_store: YtmLibraryStore::seeded_default(),
+            comms: CommsStore::seeded_default(),
             pmtiles_files,
             places: PlacesStore::seeded_default(),
             dropped_pin: None,
@@ -475,6 +480,7 @@ pub struct BridgeAppState {
     pub ytm_audio: StandaloneAudioPlayer,
     pub ytm_auth: YtmAuthManager,
     pub navidrome: Option<NavidromeConfig>,
+    pub comms_notify: Arc<tokio::sync::Notify>,
 }
 
 fn now_playing_to_track(np: &YtmNowPlaying) -> Option<YtmTrack> {
@@ -1553,10 +1559,18 @@ impl RuntimeHandle {
     }
 
     pub fn cancel_voice_listening(&self) {
-        {
+        let cleared_reply = {
             let mut st = self.inner.state.lock().expect("bridge state lock");
             st.voice_listening = false;
-        }
+            if st.comms.snapshot().voice_reply_thread_id.is_some() {
+                let s = st.comms.snapshot_mut();
+                s.voice_reply_thread_id = None;
+                s.voice_reply_contact.clear();
+                Some(s.clone())
+            } else {
+                None
+            }
+        };
         let _ = self
             .inner
             .ui_events_tx
@@ -1564,10 +1578,63 @@ impl RuntimeHandle {
                 listening: false,
                 status: String::new(),
             });
+        if let Some(snap) = cleared_reply {
+            let _ = self
+                .inner
+                .ui_events_tx
+                .send(RuntimeUiEvent::CommsUpdated(snap));
+        }
     }
 
     pub fn execute_voice_transcript(&self, transcript: String) -> Option<&'static str> {
         let trimmed = transcript.trim().to_string();
+        let active_reply = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let tid = st.comms.snapshot_mut().voice_reply_thread_id.take();
+            let contact = std::mem::take(&mut st.comms.snapshot_mut().voice_reply_contact);
+            tid.map(|id| (id, contact))
+        };
+        if let Some((tid, contact)) = active_reply {
+            {
+                let mut st = self.inner.state.lock().expect("bridge state lock");
+                st.voice_listening = false;
+            }
+            let _ = self
+                .inner
+                .ui_events_tx
+                .send(RuntimeUiEvent::VoiceListeningChanged {
+                    listening: false,
+                    status: String::new(),
+                });
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("cancel")
+                || trimmed.eq_ignore_ascii_case("never mind")
+            {
+                let snap = self.snapshot_comms();
+                let _ = self
+                    .inner
+                    .ui_events_tx
+                    .send(RuntimeUiEvent::CommsUpdated(snap));
+                return Some("comms_reply_cancelled");
+            }
+            let spoken_contact = {
+                let mut st = self.inner.state.lock().expect("bridge state lock");
+                let sent = st.comms.send_message(&tid, &trimmed, now_ms());
+                let snap = st.comms.snapshot().clone();
+                let _ = self
+                    .inner
+                    .ui_events_tx
+                    .send(RuntimeUiEvent::CommsUpdated(snap));
+                sent.map(|(name, _)| name).unwrap_or(contact)
+            };
+            emit_voice_prompt(
+                &self.inner,
+                format!("Sent to {spoken_contact}"),
+                VoiceUrgency::Routine,
+            );
+            return Some("comms_voice_reply");
+        }
+
         let Some(intent) = parse_voice_intent(&trimmed) else {
             {
                 let mut st = self.inner.state.lock().expect("bridge state lock");
@@ -1880,6 +1947,132 @@ impl RuntimeHandle {
                     });
                 }
                 Some("music_play")
+            }
+            VoiceIntent::CallContact(target) => {
+                let call = self.comms_dial(target);
+                emit_voice_prompt(
+                    &self.inner,
+                    format!("Calling {}", call.contact_name),
+                    VoiceUrgency::Routine,
+                );
+                Some("comms_call")
+            }
+            VoiceIntent::SendMessage { recipient, body } => {
+                let sent = {
+                    let mut st = self.inner.state.lock().expect("bridge state lock");
+                    let mut chosen_recip = recipient.clone();
+                    let mut chosen_body = body.clone();
+                    if st.comms.resolve_contact(&chosen_recip).is_none()
+                        && let Some((second_word, rest_body)) =
+                            body.trim().split_once(char::is_whitespace)
+                    {
+                        let candidate = format!("{chosen_recip} {second_word}");
+                        if st.comms.resolve_contact(&candidate).is_some()
+                            && !rest_body.trim().is_empty()
+                        {
+                            chosen_recip = candidate;
+                            chosen_body = rest_body.trim().to_string();
+                        }
+                    }
+                    let res = st.comms.send_message_to_recipient(
+                        &chosen_recip,
+                        &chosen_body,
+                        now_ms(),
+                    );
+                    let snap = st.comms.snapshot().clone();
+                    (res, snap)
+                };
+                let (res, snap) = sent;
+                let _ = self
+                    .inner
+                    .ui_events_tx
+                    .send(RuntimeUiEvent::CommsUpdated(snap));
+                if let Some((_, contact, _)) = res {
+                    emit_voice_prompt(
+                        &self.inner,
+                        format!("Sent to {contact}"),
+                        VoiceUrgency::Routine,
+                    );
+                }
+                Some("comms_send")
+            }
+            VoiceIntent::ReadLatestMessage => {
+                let tid = {
+                    let st = self.inner.state.lock().expect("bridge state lock");
+                    let snap = st.comms.snapshot();
+                    snap.incoming_toast
+                        .as_ref()
+                        .map(|t| t.thread_id.clone())
+                        .or_else(|| {
+                            snap.threads
+                                .iter()
+                                .find(|t| t.unread_count > 0 && !t.messages.is_empty())
+                                .or_else(|| snap.threads.iter().find(|t| !t.messages.is_empty()))
+                                .map(|t| t.id.clone())
+                        })
+                };
+                if let Some(tid) = tid {
+                    self.comms_read_message_aloud(tid);
+                } else {
+                    emit_voice_prompt(
+                        &self.inner,
+                        "No messages to read".to_string(),
+                        VoiceUrgency::Routine,
+                    );
+                }
+                Some("comms_read")
+            }
+            VoiceIntent::ReplyMessage(body) => {
+                let tid = {
+                    let st = self.inner.state.lock().expect("bridge state lock");
+                    let snap = st.comms.snapshot();
+                    snap.incoming_toast
+                        .as_ref()
+                        .map(|t| t.thread_id.clone())
+                        .or_else(|| {
+                            snap.threads
+                                .iter()
+                                .find(|t| t.unread_count > 0)
+                                .or_else(|| snap.threads.first())
+                                .map(|t| t.id.clone())
+                        })
+                };
+                if let Some(tid) = tid {
+                    if let Some(contact) = self.comms_send_message_returning_contact(tid, body) {
+                        emit_voice_prompt(
+                            &self.inner,
+                            format!("Replied to {contact}"),
+                            VoiceUrgency::Routine,
+                        );
+                    }
+                } else {
+                    emit_voice_prompt(
+                        &self.inner,
+                        "No conversation to reply to".to_string(),
+                        VoiceUrgency::Alert,
+                    );
+                }
+                Some("comms_reply")
+            }
+            VoiceIntent::AnswerCall => {
+                if self.comms_answer_call() {
+                    emit_voice_prompt(&self.inner, "Call connected".into(), VoiceUrgency::Routine);
+                } else {
+                    emit_voice_prompt(
+                        &self.inner,
+                        "No incoming call to answer".into(),
+                        VoiceUrgency::Routine,
+                    );
+                }
+                Some("comms_answer")
+            }
+            VoiceIntent::EndCall => {
+                if self.comms_end_call() {
+                    emit_voice_prompt(&self.inner, "Call ended".into(), VoiceUrgency::Routine);
+                } else {
+                    emit_voice_prompt(&self.inner, "No active call".into(), VoiceUrgency::Routine);
+                }
+                Some("comms_end")
             }
         }
     }
@@ -2499,6 +2692,619 @@ impl RuntimeHandle {
         };
         let _ = self.inner.ui_events_tx.send(RuntimeUiEvent::YtmUpdated(snap));
     }
+
+    pub fn snapshot_comms(&self) -> CommsSnapshot {
+        self.inner
+            .state
+            .lock()
+            .expect("bridge state lock")
+            .comms
+            .snapshot()
+            .clone()
+    }
+
+    fn comms_send_message_returning_contact(
+        &self,
+        thread_id: String,
+        body: String,
+    ) -> Option<String> {
+        let (sent, snap, remote_cfg) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let url = st.comms.snapshot().settings.gmessages_url.clone();
+            let tok = st.comms.snapshot().settings.gmessages_token.clone();
+            let bt_map = st.comms.snapshot().settings.bt_map_enabled;
+            let init_delivery = if url.trim().is_empty() {
+                MessageDelivery::Sent
+            } else {
+                MessageDelivery::Sending
+            };
+            let sent = st
+                .comms
+                .send_message_with_delivery(&thread_id, &body, init_delivery, now_ms());
+            let snap = st.comms.snapshot().clone();
+            (sent, snap, (url, tok, bt_map))
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if let Some((contact, phone, msg)) = sent {
+            let (url, tok, bt_map) = remote_cfg;
+            if !url.trim().is_empty() {
+                let inner = self.inner.clone();
+                let tid = thread_id;
+                let msg_id = msg.id;
+                let msg_body = msg.body;
+                self.inner.rt.spawn(async move {
+                    let delivery = match comms_bridge::dispatch_outgoing_message(
+                        &inner.http_client,
+                        &url,
+                        &tok,
+                        bt_map,
+                        &tid,
+                        &phone,
+                        &msg_body,
+                    )
+                    .await
+                    {
+                        Ok(d) => d,
+                        Err(_) => MessageDelivery::Failed,
+                    };
+                    let updated = {
+                        let mut st = inner.state.lock().expect("bridge state lock");
+                        if st.comms.update_message_delivery(&tid, &msg_id, delivery) {
+                            Some(st.comms.snapshot().clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snap) = updated {
+                        let _ = inner.ui_events_tx.send(RuntimeUiEvent::CommsUpdated(snap));
+                    }
+                });
+            }
+            Some(contact)
+        } else {
+            None
+        }
+    }
+
+    pub fn comms_send_message(&self, thread_id: String, body: String) {
+        let _ = self.comms_send_message_returning_contact(thread_id, body);
+    }
+
+    pub fn comms_open_or_create_thread(&self, name: String, phone: String) -> String {
+        let (tid, snap) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let tid = st
+                .comms
+                .open_or_create_thread(&name, &phone, MessageTransport::Rcs, now_ms());
+            st.comms.mark_thread_read(&tid);
+            let snap = st.comms.snapshot().clone();
+            (tid, snap)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        tid
+    }
+
+    pub fn comms_receive_incoming_message(
+        &self,
+        sender: String,
+        phone: String,
+        body: String,
+        transport: MessageTransport,
+    ) {
+        let (snap, spoken) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let (_, toast) =
+                st.comms
+                    .receive_incoming_message(&sender, &phone, &body, transport, now_ms());
+            let spoken = if st.comms.snapshot().settings.auto_read_incoming
+                && st.voice_mode != VoiceMode::Muted
+            {
+                Some(format!("New message from {}: {}", toast.sender_name, toast.body))
+            } else {
+                None
+            };
+            (st.comms.snapshot().clone(), spoken)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if let Some(prompt) = spoken {
+            self.inner.tts.speak(&prompt);
+        }
+    }
+
+    pub fn comms_mark_thread_read(&self, thread_id: String) {
+        let (snap, url, tok) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.comms.mark_thread_read(&thread_id);
+            let s = st.comms.snapshot().clone();
+            let u = s.settings.gmessages_url.clone();
+            let t = s.settings.gmessages_token.clone();
+            (s, u, t)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if !url.trim().is_empty() {
+            let client = self.inner.http_client.clone();
+            self.inner.rt.spawn(async move {
+                comms_bridge::dispatch_mark_read(&client, &url, &tok, &thread_id).await;
+            });
+        }
+    }
+
+    pub fn comms_dismiss_toast(&self) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.comms.dismiss_toast();
+            st.comms.snapshot().clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+    }
+
+    pub fn comms_read_message_aloud(&self, thread_id: String) {
+        let (snap, spoken, voice_allowed) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let spoken = st
+                .comms
+                .snapshot()
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .and_then(|t| {
+                    t.messages
+                        .iter()
+                        .rev()
+                        .find(|m| !m.outgoing)
+                        .or_else(|| t.messages.last())
+                        .map(|m| format!("Message from {}: {}", t.contact_name, m.body))
+                });
+            if spoken.is_some() {
+                st.comms.set_toast_reading_aloud(&thread_id, true);
+            }
+            let allowed = st.voice_mode != VoiceMode::Muted;
+            (st.comms.snapshot().clone(), spoken, allowed)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if let Some(text) = spoken {
+            if voice_allowed {
+                self.inner.tts.speak(&text);
+            }
+            let inner = self.inner.clone();
+            self.inner.rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let snap = {
+                    let mut st = inner.state.lock().expect("bridge state lock");
+                    st.comms.set_toast_reading_aloud(&thread_id, false);
+                    st.comms.snapshot().clone()
+                };
+                let _ = inner.ui_events_tx.send(RuntimeUiEvent::CommsUpdated(snap));
+            });
+        }
+    }
+
+    pub fn comms_start_voice_reply(&self, thread_id: String) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let contact = st
+                .comms
+                .snapshot()
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map(|t| t.contact_name.clone())
+                .unwrap_or_default();
+            let s = st.comms.snapshot_mut();
+            s.voice_reply_thread_id = Some(thread_id);
+            s.voice_reply_contact = contact;
+            s.clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        self.start_voice_listening();
+    }
+
+    pub fn comms_cancel_voice_reply(&self) {
+        self.cancel_voice_listening();
+    }
+
+    pub fn comms_dial(&self, target: String) -> crate::comms::ActiveCall {
+        let was_playing = {
+            let st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_snapshot.now_playing.playing
+        };
+        if was_playing {
+            self.send_ytm_command(YtmCommand::SetPlaying { playing: false });
+        }
+        let (call, snap) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let paused_ytm = was_playing
+                || st
+                    .comms
+                    .snapshot()
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|c| c.paused_ytm);
+            let call = st.comms.start_outgoing_call(&target, now_ms(), paused_ytm);
+            let snap = st.comms.snapshot().clone();
+            (call, snap)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+
+        let call_id = call.call_id.clone();
+        let dial_phone = call.phone_number.clone();
+        let livi_addr = self.inner.cfg.livi_telemetry_addr.clone();
+        self.inner.rt.spawn(async move {
+            comms_bridge::dispatch_call_control(
+                livi_addr.as_deref(),
+                CallControlAction::Dial(dial_phone),
+            )
+            .await;
+        });
+
+        if self.inner.cfg.mock_gps || self.inner.cfg.livi_telemetry_addr.is_none() {
+            let inner = self.inner.clone();
+            self.inner.rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                let snap = {
+                    let mut st = inner.state.lock().expect("bridge state lock");
+                    let matches = st
+                        .comms
+                        .snapshot()
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|c| c.call_id == call_id);
+                    if matches && st.comms.connect_dialing_call(now_ms()) {
+                        Some(st.comms.snapshot().clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap {
+                    let _ = inner.ui_events_tx.send(RuntimeUiEvent::CommsUpdated(snap));
+                }
+            });
+        }
+
+        call
+    }
+
+    pub fn comms_receive_incoming_call(
+        &self,
+        name: String,
+        phone: String,
+        label: String,
+    ) -> crate::comms::ActiveCall {
+        let was_playing = {
+            let st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_snapshot.now_playing.playing
+        };
+        if was_playing {
+            self.send_ytm_command(YtmCommand::SetPlaying { playing: false });
+        }
+        let (call, snap, speak_text) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let call =
+                st.comms
+                    .receive_incoming_call(&name, &phone, &label, now_ms(), was_playing);
+            let speak_text = if st.voice_mode != VoiceMode::Muted {
+                Some(format!("Incoming call from {}", call.contact_name))
+            } else {
+                None
+            };
+            let snap = st.comms.snapshot().clone();
+            (call, snap, speak_text)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if let Some(prompt) = speak_text {
+            self.inner.tts.speak(&prompt);
+        }
+        call
+    }
+
+    pub fn comms_answer_call(&self) -> bool {
+        let (answered, snap) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let answered = st.comms.answer_call(now_ms());
+            let snap = st.comms.snapshot().clone();
+            (answered, snap)
+        };
+        if answered {
+            let _ = self
+                .inner
+                .ui_events_tx
+                .send(RuntimeUiEvent::CommsUpdated(snap));
+            let livi_addr = self.inner.cfg.livi_telemetry_addr.clone();
+            self.inner.rt.spawn(async move {
+                comms_bridge::dispatch_call_control(livi_addr.as_deref(), CallControlAction::Answer)
+                    .await;
+            });
+        }
+        answered
+    }
+
+    pub fn comms_end_call(&self) -> bool {
+        let (ended, resume_ytm, snap) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let res = st.comms.end_call(now_ms());
+            let snap = st.comms.snapshot().clone();
+            match res {
+                Some((_, paused_ytm)) => (true, paused_ytm, snap),
+                None => (false, false, snap),
+            }
+        };
+        if ended {
+            let _ = self
+                .inner
+                .ui_events_tx
+                .send(RuntimeUiEvent::CommsUpdated(snap));
+            let livi_addr = self.inner.cfg.livi_telemetry_addr.clone();
+            self.inner.rt.spawn(async move {
+                comms_bridge::dispatch_call_control(livi_addr.as_deref(), CallControlAction::Hangup)
+                    .await;
+            });
+            if resume_ytm {
+                self.send_ytm_command(YtmCommand::SetPlaying { playing: true });
+            }
+        }
+        ended
+    }
+
+    pub fn comms_decline_with_text(&self, body: String) {
+        let (resume_ytm, snap, dispatched) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let target = st
+                .comms
+                .snapshot()
+                .active_call
+                .as_ref()
+                .map(|c| (c.contact_name.clone(), c.phone_number.clone()));
+            let resume_ytm = st
+                .comms
+                .end_call(now_ms())
+                .is_some_and(|(_, paused_ytm)| paused_ytm);
+            let url = st.comms.snapshot().settings.gmessages_url.clone();
+            let tok = st.comms.snapshot().settings.gmessages_token.clone();
+            let bt_map = st.comms.snapshot().settings.bt_map_enabled;
+            let sent_info = if let Some((name, phone)) = target {
+                let text = if body.trim().is_empty() {
+                    "Driving right now, I'll call you soon."
+                } else {
+                    body.trim()
+                };
+                let key = if phone.trim().is_empty() {
+                    name
+                } else {
+                    phone.clone()
+                };
+                st.comms
+                    .send_message_to_recipient(&key, text, now_ms())
+                    .map(|(tid, _, msg)| (tid, phone, msg.id, msg.body))
+            } else {
+                None
+            };
+            (resume_ytm, st.comms.snapshot().clone(), (url, tok, bt_map, sent_info))
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        let livi_addr = self.inner.cfg.livi_telemetry_addr.clone();
+        self.inner.rt.spawn(async move {
+            comms_bridge::dispatch_call_control(livi_addr.as_deref(), CallControlAction::Hangup)
+                .await;
+        });
+        let (url, tok, bt_map, sent_info) = dispatched;
+        if let Some((tid, phone, _msg_id, msg_body)) = sent_info
+            && !url.trim().is_empty()
+        {
+            let client = self.inner.http_client.clone();
+            self.inner.rt.spawn(async move {
+                let _ = comms_bridge::dispatch_outgoing_message(
+                    &client,
+                    &url,
+                    &tok,
+                    bt_map,
+                    &tid,
+                    &phone,
+                    &msg_body,
+                )
+                .await;
+            });
+        }
+        if resume_ytm {
+            self.send_ytm_command(YtmCommand::SetPlaying { playing: true });
+        }
+    }
+
+    pub fn comms_toggle_mute(&self) {
+        let (muted, snap) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let m = st.comms.toggle_mute();
+            (m, st.comms.snapshot().clone())
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        let livi_addr = self.inner.cfg.livi_telemetry_addr.clone();
+        self.inner.rt.spawn(async move {
+            comms_bridge::dispatch_call_control(
+                livi_addr.as_deref(),
+                CallControlAction::SetMuted(muted),
+            )
+            .await;
+        });
+    }
+
+    pub fn comms_toggle_audio_route(&self) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.comms.toggle_audio_route();
+            st.comms.snapshot().clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+    }
+
+    pub fn comms_send_dtmf(&self, digit: String) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.comms.append_dtmf(&digit);
+            st.comms.snapshot().clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if !digit.trim().is_empty() {
+            let livi_addr = self.inner.cfg.livi_telemetry_addr.clone();
+            self.inner.rt.spawn(async move {
+                comms_bridge::dispatch_call_control(
+                    livi_addr.as_deref(),
+                    CallControlAction::Dtmf(digit),
+                )
+                .await;
+            });
+        }
+    }
+
+    pub fn comms_set_call_minimized(&self, minimized: bool) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.comms.set_call_minimized(minimized);
+            st.comms.snapshot().clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+    }
+
+    pub fn comms_set_auto_read(&self, enabled: bool) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.comms.set_auto_read_incoming(enabled);
+            st.comms.snapshot().clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+    }
+
+    pub fn comms_update_config(
+        &self,
+        gmessages_url: String,
+        gmessages_token: Option<String>,
+        bt_map_enabled: bool,
+        auto_read_incoming: bool,
+    ) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            st.comms.apply_bridge_config(
+                gmessages_url,
+                gmessages_token,
+                bt_map_enabled,
+                auto_read_incoming,
+            );
+            st.comms.snapshot().clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        self.inner.comms_notify.notify_one();
+    }
+
+    pub fn comms_trigger_reconnect(&self) {
+        let snap = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let has_url = !st.comms.snapshot().settings.gmessages_url.trim().is_empty();
+            if has_url {
+                st.comms.snapshot_mut().bridge_connecting = true;
+            }
+            st.comms.snapshot().clone()
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        self.inner.comms_notify.notify_one();
+    }
+
+    pub fn comms_simulate_incoming_text(&self) {
+        let (snap, spoken) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let (_, toast) = st.comms.simulate_next_demo_message(now_ms());
+            let spoken = if st.comms.snapshot().settings.auto_read_incoming
+                && st.voice_mode != VoiceMode::Muted
+            {
+                Some(format!("New message from {}: {}", toast.sender_name, toast.body))
+            } else {
+                None
+            };
+            (st.comms.snapshot().clone(), spoken)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if let Some(prompt) = spoken {
+            self.inner.tts.speak(&prompt);
+        }
+    }
+
+    pub fn comms_simulate_incoming_call(&self) {
+        let was_playing = {
+            let st = self.inner.state.lock().expect("bridge state lock");
+            st.ytm_snapshot.now_playing.playing
+        };
+        if was_playing {
+            self.send_ytm_command(YtmCommand::SetPlaying { playing: false });
+        }
+        let (snap, speak_text) = {
+            let mut st = self.inner.state.lock().expect("bridge state lock");
+            let call = st.comms.simulate_next_demo_call(now_ms(), was_playing);
+            let speak_text = if st.voice_mode != VoiceMode::Muted {
+                Some(format!("Incoming call from {}", call.contact_name))
+            } else {
+                None
+            };
+            (st.comms.snapshot().clone(), speak_text)
+        };
+        let _ = self
+            .inner
+            .ui_events_tx
+            .send(RuntimeUiEvent::CommsUpdated(snap));
+        if let Some(prompt) = speak_text {
+            self.inner.tts.speak(&prompt);
+        }
+    }
 }
 
 pub fn scan_pmtiles_dir(dir: &Path) -> Vec<String> {
@@ -2899,6 +3705,184 @@ async fn post_ytm_auth_signout(State(app): State<BridgeAppState>) -> Json<YtmSna
     Json(handle.snapshot_ytm())
 }
 
+async fn get_comms_status(State(app): State<BridgeAppState>) -> Json<CommsSnapshot> {
+    Json(RuntimeHandle::from_app(app).snapshot_comms())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommsIncomingMsgPost {
+    #[serde(default)]
+    sender: String,
+    #[serde(default)]
+    phone: String,
+    body: String,
+    #[serde(default)]
+    transport: String,
+}
+
+async fn post_comms_incoming_message(
+    State(app): State<BridgeAppState>,
+    Json(req): Json<CommsIncomingMsgPost>,
+) -> Response {
+    if req.body.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "message body cannot be empty").into_response();
+    }
+    let handle = RuntimeHandle::from_app(app);
+    handle.comms_receive_incoming_message(
+        req.sender,
+        req.phone,
+        req.body,
+        MessageTransport::from_str_lossy(&req.transport),
+    );
+    Json(handle.snapshot_comms()).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommsSendMsgPost {
+    #[serde(default)]
+    thread_id: String,
+    #[serde(default)]
+    recipient: String,
+    body: String,
+}
+
+async fn post_comms_send_message(
+    State(app): State<BridgeAppState>,
+    Json(req): Json<CommsSendMsgPost>,
+) -> Response {
+    let trimmed_body = req.body.trim().to_string();
+    if trimmed_body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "message body cannot be empty").into_response();
+    }
+    let handle = RuntimeHandle::from_app(app);
+    if !req.thread_id.trim().is_empty() {
+        handle.comms_send_message(req.thread_id.trim().to_string(), trimmed_body);
+        return Json(handle.snapshot_comms()).into_response();
+    }
+    if !req.recipient.trim().is_empty() {
+        let tid = handle.comms_open_or_create_thread(String::new(), req.recipient.trim().to_string());
+        handle.comms_send_message(tid, trimmed_body);
+        return Json(handle.snapshot_comms()).into_response();
+    }
+    (StatusCode::BAD_REQUEST, "threadId or recipient is required").into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CommsSimulateCallPost {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    phone: String,
+    #[serde(default)]
+    label: String,
+}
+
+async fn post_comms_simulate_call(
+    State(app): State<BridgeAppState>,
+    req: Option<Json<CommsSimulateCallPost>>,
+) -> Json<CommsSnapshot> {
+    let handle = RuntimeHandle::from_app(app);
+    if let Some(Json(payload)) = req
+        && (!payload.name.trim().is_empty() || !payload.phone.trim().is_empty())
+    {
+        handle.comms_receive_incoming_call(payload.name, payload.phone, payload.label);
+    } else {
+        handle.comms_simulate_incoming_call();
+    }
+    Json(handle.snapshot_comms())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommsCallActionPost {
+    action: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    digit: String,
+    #[serde(default)]
+    minimized: Option<bool>,
+    #[serde(default)]
+    message: String,
+}
+
+async fn post_comms_call_action(
+    State(app): State<BridgeAppState>,
+    Json(req): Json<CommsCallActionPost>,
+) -> Response {
+    let handle = RuntimeHandle::from_app(app);
+    match req.action.trim().to_ascii_lowercase().as_str() {
+        "dial" | "call" => {
+            if req.target.trim().is_empty() {
+                return (StatusCode::BAD_REQUEST, "target is required for dial").into_response();
+            }
+            handle.comms_dial(req.target);
+        }
+        "answer" | "accept" => {
+            handle.comms_answer_call();
+        }
+        "end" | "hangup" | "hang_up" => {
+            handle.comms_end_call();
+        }
+        "decline" | "decline_text" => {
+            handle.comms_decline_with_text(req.message);
+        }
+        "mute" => {
+            handle.comms_toggle_mute();
+        }
+        "route" | "audio" => {
+            handle.comms_toggle_audio_route();
+        }
+        "dtmf" => {
+            handle.comms_send_dtmf(req.digit);
+        }
+        "minimize" => {
+            handle.comms_set_call_minimized(req.minimized.unwrap_or(true));
+        }
+        "expand" => {
+            handle.comms_set_call_minimized(false);
+        }
+        _ => {
+            return (StatusCode::BAD_REQUEST, "unknown call action").into_response();
+        }
+    }
+    Json(handle.snapshot_comms()).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommsConfigPost {
+    #[serde(default)]
+    gmessages_url: Option<String>,
+    #[serde(default)]
+    gmessages_token: Option<String>,
+    #[serde(default)]
+    bt_map_enabled: Option<bool>,
+    #[serde(default)]
+    auto_read_incoming: Option<bool>,
+    #[serde(default)]
+    reconnect: bool,
+}
+
+async fn post_comms_config(
+    State(app): State<BridgeAppState>,
+    Json(req): Json<CommsConfigPost>,
+) -> Json<CommsSnapshot> {
+    let handle = RuntimeHandle::from_app(app);
+    let cur = handle.snapshot_comms().settings;
+    let url = req.gmessages_url.unwrap_or(cur.gmessages_url);
+    let bt_map = req.bt_map_enabled.unwrap_or(cur.bt_map_enabled);
+    let auto_read = req.auto_read_incoming.unwrap_or(cur.auto_read_incoming);
+    handle.comms_update_config(url, req.gmessages_token, bt_map, auto_read);
+    if req.reconnect {
+        handle.comms_trigger_reconnect();
+    }
+    Json(handle.snapshot_comms())
+}
+
 /// Builds the Axum HTTP router for MapLibre assets, live web preview, status, route queue, and `.pmtiles` ranges.
 pub fn build_http_router(app: BridgeAppState) -> Router {
     Router::new()
@@ -2909,6 +3893,12 @@ pub fn build_http_router(app: BridgeAppState) -> Router {
         .route("/api/dev/off-route", post(post_dev_off_route))
         .route("/api/places", get(get_places))
         .route("/api/voice/transcript", post(post_voice_transcript))
+        .route("/api/comms/status", get(get_comms_status))
+        .route("/api/comms/config", post(post_comms_config))
+        .route("/api/comms/messages/incoming", post(post_comms_incoming_message))
+        .route("/api/comms/messages/send", post(post_comms_send_message))
+        .route("/api/comms/call/simulate", post(post_comms_simulate_call))
+        .route("/api/comms/call/action", post(post_comms_call_action))
         .route("/api/ytm/status", get(get_ytm_status))
         .route("/api/ytm/library", get(get_ytm_library))
         .route("/api/ytm/command", post(post_ytm_command))
@@ -3420,7 +4410,13 @@ fn tile_style_for_state(layer: MapLayer, dark: bool) -> TileStyle {
             }
         }
         MapLayer::Satellite => TileStyle::Satellite,
-        MapLayer::Topo => TileStyle::Topo,
+        MapLayer::Topo => {
+            if dark {
+                TileStyle::TopoDark
+            } else {
+                TileStyle::TopoLight
+            }
+        }
     }
 }
 
@@ -3529,6 +4525,7 @@ pub fn start(rt: &tokio::runtime::Handle, cfg: BridgeConfig) -> RuntimeHandle {
     let mut init_bridge_state = BridgeState::new(pmtiles_files);
     init_bridge_state.places = PlacesStore::load_or_default(&cfg.places_path);
     init_bridge_state.ytm_store = YtmLibraryStore::load_or_default(&cfg.ytm_store_path);
+    init_bridge_state.comms = CommsStore::load_or_seeded_default();
     init_bridge_state.ytm_snapshot.has_saved_profile = ytm_auth.has_saved_profile();
     init_bridge_state.sync_ytm_store_snapshot();
     init_bridge_state.latest_gps = init_gps;
@@ -3554,6 +4551,7 @@ pub fn start(rt: &tokio::runtime::Handle, cfg: BridgeConfig) -> RuntimeHandle {
         ytm_audio,
         ytm_auth,
         navidrome: navidrome.clone(),
+        comms_notify: Arc::new(tokio::sync::Notify::new()),
     };
 
     // Prefetch initial YouTube Music covers asynchronously so album art pops in right away.
@@ -3593,6 +4591,35 @@ pub fn start(rt: &tokio::runtime::Handle, cfg: BridgeConfig) -> RuntimeHandle {
             request_ytm_artwork_urls(&app_nav, urls);
         });
     }
+
+    // Live Google Messages Tailscale / Matrix / BT MAP supervision loop.
+    rt.spawn(comms_bridge::run_comms_bridge_loop(app.clone()));
+
+    // 1 Hz YTM playback + Comms call duration / toast expiration tickers.
+    let app_for_comms_tick = app.clone();
+    rt.spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let update = {
+                let mut st = app_for_comms_tick.state.lock().expect("bridge state lock");
+                let now = now_ms();
+                let call_changed = st.comms.tick_active_call(now);
+                let toast_expired = st.comms.expire_toast_if_stale(now, 12_000);
+                if call_changed || toast_expired {
+                    Some(st.comms.snapshot().clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = update {
+                let _ = app_for_comms_tick
+                    .ui_events_tx
+                    .send(RuntimeUiEvent::CommsUpdated(snap));
+            }
+        }
+    });
 
     // 1 Hz YTM playback ticker for standalone/offline mode.
     let app_for_ytm_tick = app.clone();

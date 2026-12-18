@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 pub mod bridge;
+pub mod comms;
+pub mod comms_bridge;
 pub mod gpsd;
 pub mod map_state;
 pub mod places;
@@ -30,6 +32,16 @@ mod tests {
         BridgeAppState, BridgeConfig, BridgeState, PreviewBridge, PreviewInputEvent, RuntimeHandle,
         RuntimeUiEvent, build_http_router, handle_ws_stream, scan_pmtiles_dir,
     };
+    use crate::comms::{
+        AudioRoute, CallDirection, CallPhase, CommsStore, MessageDelivery, MessageTransport,
+        format_call_duration, format_phone_number, initials_for, normalize_digits,
+    };
+    use crate::comms_bridge::{
+        BridgeProtocol, BridgeWsEvent, detect_bridge_protocol, dispatch_outgoing_message,
+        normalize_bridge_url, parse_bluetoothctl_devices, parse_gmessages_threads_json,
+        parse_gmessages_ws_event, parse_livi_status_phone_active, parse_matrix_sync_json,
+        parse_ofono_calls_output, run_comms_bridge_loop, sync_remote_bridge, ws_events_url,
+    };
     use crate::gpsd::{GpsFix, GpsState, MockDriver, MockRouteTrack, parse_gpsd_line};
     use crate::map_state::{
         ActiveRoute, MapLayer, QueuedDestination, RouteOptions, RouteStep, RouteWaypoint,
@@ -42,7 +54,10 @@ mod tests {
         parse_mapbox_search_response, parse_osrm_route, parse_osrm_routes, parse_photon_response,
         parse_valhalla_routes, rank_routes_for_options,
     };
-    use crate::tiles::{DecodedTile, TileCache, TileKey, TileStyle, lat_lon_to_world, world_to_lat_lon};
+    use crate::tiles::{
+        DecodedTile, TileCache, TileKey, TileStyle, grade_apple_topo_dark_pixel,
+        grade_apple_topo_light_pixel, lat_lon_to_world, world_to_lat_lon,
+    };
     use crate::voice::{
         TtsSpeaker, VoiceIntent, VoiceMode, VoicePromptEngine, VoiceUrgency, parse_voice_intent,
     };
@@ -206,6 +221,7 @@ mod tests {
             ytm_audio: StandaloneAudioPlayer::new(None),
             ytm_auth: YtmAuthManager::new(YtmAuthConfig::default()),
             navidrome: None,
+            comms_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -422,7 +438,8 @@ mod tests {
             TileStyle::VectorLightLabels,
             TileStyle::Satellite,
             TileStyle::SatelliteLabels,
-            TileStyle::Topo,
+            TileStyle::TopoLight,
+            TileStyle::TopoDark,
         ] {
             let url = style.url(15, 6802, 12403);
             assert!(!url.contains("cartocdn"), "unexpected watermarked URL: {url}");
@@ -1263,7 +1280,10 @@ mod tests {
         assert_eq!(TileStyle::VectorDark.cache_key_for(true), "mb-dark-v11-2x");
         assert_eq!(TileStyle::VectorLight.cache_key_for(true), "mb-light-v11-2x");
         assert_eq!(TileStyle::Satellite.cache_key_for(true), "mb-sat-streets-2x");
-        assert_eq!(TileStyle::Topo.cache_key_for(true), "mb-outdoors-2x");
+        assert_eq!(TileStyle::TopoLight.cache_key_for(true), "mb-outdoors-2x");
+        assert_eq!(TileStyle::TopoDark.cache_key_for(true), "mb-outdoors-2x");
+        assert_eq!(TileStyle::TopoLight.cache_key_for(false), "esri-topo");
+        assert_eq!(TileStyle::TopoDark.cache_key_for(false), "esri-topo");
 
         assert_eq!(TileStyle::VectorDark.max_zoom_for(false), 16);
         assert_eq!(TileStyle::VectorDark.max_zoom_for(true), 18);
@@ -2087,5 +2107,895 @@ mod tests {
         ws_server.abort();
         http_server.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn comms_store_messages_calls_and_persistence_roundtrip() {
+        assert_eq!(normalize_digits("(303) 555-0148"), "3035550148");
+        assert_eq!(initials_for("Alex Rivera", ""), "AR");
+        assert_eq!(initials_for("Mom", ""), "M");
+        assert_eq!(initials_for("", "3035550148"), "#");
+        assert_eq!(format_phone_number("3035550148"), "(303) 555-0148");
+        assert_eq!(format_phone_number("13035550148"), "+1 (303) 555-0148");
+        assert_eq!(format_phone_number("303555"), "(303) 555");
+        assert_eq!(format_phone_number("5550148"), "555-0148");
+        assert_eq!(format_call_duration(42), "00:42");
+        assert_eq!(format_call_duration(3852), "1:04:12");
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gx470-comms-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = temp_dir.join("comms.json");
+        let mut store = CommsStore::load_or_seeded_default_at(&path);
+        assert_eq!(store.snapshot().contacts.len(), 5);
+        assert_eq!(store.snapshot().threads.len(), 4);
+        assert_eq!(store.snapshot().unread_total, 2);
+
+        assert_eq!(
+            store.resolve_contact("sarah").map(|c| c.name.as_str()),
+            Some("Sarah Chen")
+        );
+        assert_eq!(
+            store.resolve_contact("7205550117").map(|c| c.name.as_str()),
+            Some("Mom")
+        );
+
+        let initial_unread = store.snapshot().unread_total;
+        let (tid, toast) = store.receive_incoming_message(
+            "Mom",
+            "(720) 555-0117",
+            "Save some trail photos!",
+            MessageTransport::Sms,
+            1_700_001_000_000,
+        );
+        assert_eq!(store.snapshot().threads[0].id, tid);
+        assert_eq!(toast.sender_name, "Mom");
+        assert_eq!(store.snapshot().unread_total, initial_unread + 1);
+        assert!(store.snapshot().incoming_toast.is_some());
+
+        let (sent_name, sent_msg) = store
+            .send_message(&tid, "Will do!", 1_700_001_005_000)
+            .expect("send message");
+        assert_eq!(sent_name, "Mom");
+        assert_eq!(sent_msg.body, "Will do!");
+        assert!(store.snapshot().incoming_toast.is_none());
+        assert_eq!(store.snapshot().threads[0].unread_count, 0);
+
+        let (_, new_name, _) = store
+            .send_message_to_recipient("3035559988", "Testing new contact", 1_700_001_010_000)
+            .expect("send to phone number");
+        assert_eq!(new_name, "(303) 555-9988");
+
+        // Incoming -> answer -> tick -> controls -> end
+        let incoming = store.receive_incoming_call(
+            "Alex Rivera",
+            "(303) 555-0148",
+            "Mobile",
+            1_700_001_020_000,
+            true,
+        );
+        assert_eq!(incoming.phase, CallPhase::Incoming);
+        assert!(store.answer_call(1_700_001_021_000));
+        assert!(store.tick_active_call(1_700_001_063_000));
+        assert_eq!(store.snapshot().active_call.as_ref().unwrap().duration_secs, 42);
+        assert!(store.toggle_mute());
+        assert_eq!(store.toggle_audio_route(), AudioRoute::PhoneHandset);
+        store.append_dtmf("5");
+        store.set_call_minimized(true);
+        let (rec, paused_ytm) = store.end_call(1_700_001_063_000).expect("end call");
+        assert!(paused_ytm);
+        assert_eq!(rec.direction, CallDirection::Incoming);
+        assert_eq!(rec.duration_secs, 42);
+        assert!(store.snapshot().active_call.is_none());
+
+        // Outgoing -> connect -> end logs Outgoing
+        store.start_outgoing_call("sarah", 1_700_001_070_000, false);
+        assert!(store.connect_dialing_call(1_700_001_072_000));
+        let (out_rec, _) = store.end_call(1_700_001_080_000).expect("end outgoing");
+        assert_eq!(out_rec.direction, CallDirection::Outgoing);
+
+        // Ringing declined before answer logs Missed
+        store.receive_incoming_call("Mom", "(720) 555-0117", "Home", 1_700_001_090_000, false);
+        let (missed_rec, _) = store.end_call(1_700_001_092_000).expect("decline call");
+        assert_eq!(missed_rec.direction, CallDirection::Missed);
+        assert_eq!(missed_rec.duration_label, "Declined");
+
+        // Reload persisted state from disk and verify cleanup of transient overlays
+        let reloaded = CommsStore::load_or_seeded_default_at(&path);
+        assert!(reloaded.snapshot().active_call.is_none());
+        assert!(reloaded.snapshot().incoming_toast.is_none());
+        assert!(reloaded
+            .snapshot()
+            .threads
+            .iter()
+            .any(|t| t.phone_number == "(303) 555-9988"));
+        assert_eq!(reloaded.snapshot().recent_calls[0].contact_name, "Mom");
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn voice_parses_communications_intents_and_executes_flows() {
+        assert_eq!(
+            parse_voice_intent("Hey Car, call Alex"),
+            Some(VoiceIntent::CallContact("Alex".to_string()))
+        );
+        assert_eq!(
+            parse_voice_intent("dial 303 555 0194"),
+            Some(VoiceIntent::CallContact("303 555 0194".to_string()))
+        );
+        assert_eq!(
+            parse_voice_intent("phone mom"),
+            Some(VoiceIntent::CallContact("mom".to_string()))
+        );
+        assert_eq!(
+            parse_voice_intent("text alex on my way"),
+            Some(VoiceIntent::SendMessage {
+                recipient: "alex".to_string(),
+                body: "on my way".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_voice_intent("text 303 555 0194 almost there"),
+            Some(VoiceIntent::SendMessage {
+                recipient: "303 555 0194".to_string(),
+                body: "almost there".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_voice_intent("send a text to mom be there in 10"),
+            Some(VoiceIntent::SendMessage {
+                recipient: "mom".to_string(),
+                body: "be there in 10".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_voice_intent("message sarah: grabbing coffee"),
+            Some(VoiceIntent::SendMessage {
+                recipient: "sarah".to_string(),
+                body: "grabbing coffee".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_voice_intent("read my messages"),
+            Some(VoiceIntent::ReadLatestMessage)
+        );
+        assert_eq!(
+            parse_voice_intent("read last message"),
+            Some(VoiceIntent::ReadLatestMessage)
+        );
+        assert_eq!(
+            parse_voice_intent("reply sounds good"),
+            Some(VoiceIntent::ReplyMessage("sounds good".to_string()))
+        );
+        assert_eq!(parse_voice_intent("answer call"), Some(VoiceIntent::AnswerCall));
+        assert_eq!(parse_voice_intent("pick up"), Some(VoiceIntent::AnswerCall));
+        assert_eq!(parse_voice_intent("hang up"), Some(VoiceIntent::EndCall));
+        assert_eq!(parse_voice_intent("end call"), Some(VoiceIntent::EndCall));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gx470-comms-voice-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let app = make_test_app(temp_dir.clone());
+        let handle = RuntimeHandle::from_app(app);
+
+        handle.comms_start_voice_reply("t-alex".to_string());
+        assert_eq!(
+            handle.snapshot_comms().voice_reply_thread_id.as_deref(),
+            Some("t-alex")
+        );
+        assert_eq!(
+            handle.execute_voice_transcript("Heading up the canyon now".to_string()),
+            Some("comms_voice_reply")
+        );
+        let snap = handle.snapshot_comms();
+        assert!(snap.voice_reply_thread_id.is_none());
+        assert_eq!(
+            snap.threads[0].messages.last().map(|m| m.body.as_str()),
+            Some("Heading up the canyon now")
+        );
+
+        assert_eq!(
+            handle.execute_voice_transcript("text sarah grabbing trail snacks".to_string()),
+            Some("comms_send")
+        );
+        let snap_after_send = handle.snapshot_comms();
+        assert_eq!(snap_after_send.threads[0].contact_name, "Sarah Chen");
+        assert_eq!(
+            snap_after_send.threads[0].messages.last().map(|m| m.body.as_str()),
+            Some("grabbing trail snacks")
+        );
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn http_comms_endpoints_drive_messages_and_call_actions() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gx470-comms-http-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let app = make_test_app(temp_dir.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_http_router(app);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (status, _, body) = raw_http_request(
+            addr,
+            &format!("GET /api/comms/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let initial: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let initial_unread = initial["unreadTotal"].as_u64().unwrap();
+        assert!(initial["threads"].is_array());
+        assert!(initial["contacts"].is_array());
+        assert!(initial["recentCalls"].is_array());
+
+        let inc_payload = r#"{"sender":"Sarah Chen","phone":"(303) 555-0192","body":"Coffee is ready!","transport":"rcs"}"#;
+        let (status, _, body) = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/comms/messages/incoming HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inc_payload}",
+                inc_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let after_inc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(after_inc["unreadTotal"].as_u64(), Some(initial_unread + 1));
+        assert_eq!(after_inc["incomingToast"]["body"], "Coffee is ready!");
+        let tid = after_inc["incomingToast"]["threadId"].as_str().unwrap().to_string();
+
+        let send_payload = format!(r#"{{"threadId":"{tid}","body":"On my way!"}}"#);
+        let (status, _, body) = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/comms/messages/send HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{send_payload}",
+                send_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let after_send: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(after_send["incomingToast"].is_null());
+
+        // Simulate incoming call and walk through actions
+        let sim_payload = r#"{"name":"Alex Rivera","phone":"(303) 555-0148","label":"Mobile"}"#;
+        let (status, _, body) = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/comms/call/simulate HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sim_payload}",
+                sim_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let ringing: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ringing["activeCall"]["phase"], "incoming");
+
+        for (action_json, check_field, expected) in [
+            (r#"{"action":"answer"}"#, "phase", serde_json::json!("active")),
+            (r#"{"action":"mute"}"#, "muted", serde_json::json!(true)),
+            (r#"{"action":"route"}"#, "audioRoute", serde_json::json!("phone-handset")),
+            (r#"{"action":"dtmf","digit":"9"}"#, "dtmfDigits", serde_json::json!("9")),
+            (r#"{"action":"minimize","minimized":true}"#, "minimized", serde_json::json!(true)),
+        ] {
+            let (st, _, b) = raw_http_request(
+                addr,
+                &format!(
+                    "POST /api/comms/call/action HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{action_json}",
+                    action_json.len()
+                ),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let snap: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(snap["activeCall"][check_field], expected);
+        }
+
+        let end_json = r#"{"action":"end"}"#;
+        let (st, _, b) = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/comms/call/action HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{end_json}",
+                end_json.len()
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let ended: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(ended["activeCall"].is_null());
+        assert_eq!(ended["recentCalls"][0]["contactName"], "Alex Rivera");
+
+        // Simulate incoming call + decline with text
+        let (st, _, _) = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/comms/call/simulate HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let decl_json = r#"{"action":"decline","message":"Driving, call you soon"}"#;
+        let (st, _, b) = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/comms/call/action HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{decl_json}",
+                decl_json.len()
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let declined: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(declined["activeCall"].is_null());
+        assert_eq!(declined["recentCalls"][0]["durationLabel"], "Declined");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn comms_bridge_parsers_handle_gmessages_matrix_bt_livi_and_ofono() {
+        assert_eq!(normalize_bridge_url(""), "");
+        assert_eq!(
+            normalize_bridge_url("ts-home:8788/"),
+            "http://ts-home:8788"
+        );
+        assert_eq!(
+            normalize_bridge_url("https://msg.ts.net/"),
+            "https://msg.ts.net"
+        );
+        assert_eq!(
+            normalize_bridge_url("matrix://matrix.ts.net/"),
+            "https://matrix.ts.net"
+        );
+        assert_eq!(
+            normalize_bridge_url("matrix:example.ts.net"),
+            "https://example.ts.net"
+        );
+
+        assert_eq!(
+            detect_bridge_protocol("http://home-pi:8788"),
+            BridgeProtocol::GxGmessages
+        );
+        assert_eq!(
+            detect_bridge_protocol("https://home.ts.net/_matrix/client"),
+            BridgeProtocol::Matrix
+        );
+        assert_eq!(
+            detect_bridge_protocol("matrix://home.ts.net"),
+            BridgeProtocol::Matrix
+        );
+
+        assert_eq!(
+            ws_events_url("http://home-pi:8788/", ""),
+            Some("ws://home-pi:8788/ws/events".to_string())
+        );
+        assert_eq!(
+            ws_events_url("https://msg.ts.net/", "tok+1"),
+            Some("wss://msg.ts.net/ws/events?token=tok%2B1".to_string())
+        );
+
+        let threads_json = serde_json::json!({
+            "threads": [{
+                "id": "gm-1",
+                "contactName": "Alex Rivera",
+                "phoneNumber": "3035550148",
+                "transport": "rcs",
+                "unreadCount": 2,
+                "messages": [{
+                    "id": "m-1",
+                    "senderName": "Alex Rivera",
+                    "outgoing": false,
+                    "body": "Air down at the trailhead",
+                    "timestampMs": 1700000001000u64,
+                    "delivery": "delivered"
+                }]
+            }],
+            "contacts": [{
+                "id": "c-alex",
+                "name": "Alex Rivera",
+                "phoneNumber": "3035550148",
+                "favorite": true
+            }]
+        });
+        let (threads, contacts) =
+            parse_gmessages_threads_json(threads_json.to_string().as_bytes()).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "gm-1");
+        assert_eq!(threads[0].phone_number, "(303) 555-0148");
+        assert_eq!(threads[0].transport, MessageTransport::Rcs);
+        assert_eq!(threads[0].unread_count, 2);
+        assert_eq!(threads[0].messages[0].delivery, MessageDelivery::Delivered);
+        assert_eq!(contacts.len(), 1);
+        assert!(contacts[0].favorite);
+
+        assert_eq!(
+            parse_gmessages_ws_event(
+                r#"{"type":"message.received","threadId":"gm-1","sender":"Alex","phone":"+13035550148","body":"ETA 5m","transport":"rcs"}"#
+            ),
+            Some(BridgeWsEvent::MessageReceived {
+                thread_id: "gm-1".to_string(),
+                sender: "Alex".to_string(),
+                phone: "+13035550148".to_string(),
+                body: "ETA 5m".to_string(),
+                transport: MessageTransport::Rcs,
+            })
+        );
+        assert_eq!(
+            parse_gmessages_ws_event(
+                r#"{"type":"message.status","threadId":"gm-1","messageId":"m-1","delivery":"read"}"#
+            ),
+            Some(BridgeWsEvent::MessageStatus {
+                thread_id: "gm-1".to_string(),
+                message_id: "m-1".to_string(),
+                delivery: MessageDelivery::Read,
+            })
+        );
+        assert_eq!(
+            parse_gmessages_ws_event(
+                r#"{"type":"bridge.status","connected":true,"phoneName":"Pixel 9","detail":"Online"}"#
+            ),
+            Some(BridgeWsEvent::BridgeStatus {
+                connected: true,
+                phone_name: "Pixel 9".to_string(),
+                detail: "Online".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_gmessages_ws_event(
+                r#"{"type":"call.event","phase":"incoming","name":"Alex","phone":"3035550148","label":"Mobile"}"#
+            ),
+            Some(BridgeWsEvent::CallEvent {
+                phase: CallPhase::Incoming,
+                name: "Alex".to_string(),
+                phone: "3035550148".to_string(),
+                label: "Mobile".to_string(),
+            })
+        );
+
+        let matrix_json = serde_json::json!({
+            "rooms": {
+                "join": {
+                    "!room1:ts.net": {
+                        "state": {
+                            "events": [{
+                                "type": "m.room.name",
+                                "content": { "name": "Trail Group" }
+                            }]
+                        },
+                        "timeline": {
+                            "events": [{
+                                "type": "m.room.message",
+                                "event_id": "$ev1",
+                                "sender": "@alex:ts.net",
+                                "origin_server_ts": 1700000002000u64,
+                                "content": { "msgtype": "m.text", "body": "On channel 16" }
+                            }]
+                        },
+                        "unread_notifications": { "notification_count": 1 }
+                    }
+                }
+            }
+        });
+        let mx_threads = parse_matrix_sync_json(matrix_json.to_string().as_bytes()).unwrap();
+        assert_eq!(mx_threads.len(), 1);
+        assert_eq!(mx_threads[0].contact_name, "Trail Group");
+        assert_eq!(mx_threads[0].unread_count, 1);
+        assert_eq!(mx_threads[0].messages[0].body, "On channel 16");
+
+        let bt = parse_bluetoothctl_devices(
+            "Device AA:BB:CC:DD:EE:FF Pixel 9 Pro\nignored line\nDevice 11:22:33:44:55:66 Radio",
+        );
+        assert_eq!(
+            bt,
+            vec![
+                ("AA:BB:CC:DD:EE:FF".to_string(), "Pixel 9 Pro".to_string()),
+                ("11:22:33:44:55:66".to_string(), "Radio".to_string()),
+            ]
+        );
+
+        assert_eq!(
+            parse_livi_status_phone_active(br#"{"phone":{"active":true}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_livi_status_phone_active(br#"{"phone":{"active":false}}"#),
+            Some(false)
+        );
+        assert_eq!(parse_livi_status_phone_active(b"invalid"), None);
+
+        let ofono = parse_ofono_calls_output(
+            "/modem1/voicecall01 State=\"incoming\" LineIdentification=\"+13035550199\" Name=\"Sarah\"\n",
+        );
+        assert_eq!(ofono.len(), 1);
+        assert_eq!(ofono[0].object_path, "/modem1/voicecall01");
+        assert_eq!(ofono[0].state, "incoming");
+        assert_eq!(ofono[0].number, "+13035550199");
+        assert_eq!(ofono[0].name, "Sarah");
+    }
+
+    #[tokio::test]
+    async fn comms_bridge_http_ws_sync_and_config_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gx470-comms-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let sent_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_bodies_srv = sent_bodies.clone();
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_url = format!("http://{mock_addr}");
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let sent_ref = sent_bodies_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 512];
+                    let n = match stream.peek(&mut peek).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.starts_with("GET /ws/events") {
+                        if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                            let push = serde_json::json!({
+                                "type": "message.received",
+                                "threadId": "gm-trail-crew",
+                                "sender": "Trail Crew",
+                                "phone": "+13035550177",
+                                "body": "Coffee stop before air-down",
+                                "transport": "rcs"
+                            });
+                            let _ = ws
+                                .send(tokio_tungstenite::tungstenite::Message::text(
+                                    push.to_string(),
+                                ))
+                                .await;
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        }
+                        return;
+                    }
+
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let r = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(r) => r,
+                        };
+                        buf.extend_from_slice(&tmp[..r]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let req_head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = req_head
+                        .lines()
+                        .find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let r = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(r) => r,
+                        };
+                        buf.extend_from_slice(&tmp[..r]);
+                    }
+                    let first_line = req_head.lines().next().unwrap_or("");
+                    let body_str = if first_line.starts_with("GET /api/threads") {
+                        serde_json::json!({
+                            "threads": [{
+                                "id": "gm-trail-crew",
+                                "contactName": "Trail Crew",
+                                "phoneNumber": "+13035550177",
+                                "transport": "rcs",
+                                "unreadCount": 0,
+                                "messages": [{
+                                    "id": "m-crew-1",
+                                    "senderName": "Trail Crew",
+                                    "outgoing": false,
+                                    "body": "Meet at Rollins Pass at 9am",
+                                    "timestampMs": 1700000010000u64,
+                                    "delivery": "delivered"
+                                }]
+                            }],
+                            "contacts": []
+                        })
+                        .to_string()
+                    } else if first_line.starts_with("POST /api/messages/send") {
+                        let req_body =
+                            String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                                .to_string();
+                        sent_ref.lock().unwrap().push(req_body);
+                        r#"{"ok":true}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mut app = make_test_app(temp_dir.clone());
+        app.cfg.mock_gps = true;
+
+        // Direct sync & outgoing dispatch checks
+        let (synced_threads, _, detail) =
+            sync_remote_bridge(&app.http_client, &mock_url, "secret-tok")
+                .await
+                .unwrap();
+        assert_eq!(synced_threads.len(), 1);
+        assert_eq!(synced_threads[0].id, "gm-trail-crew");
+        assert!(detail.contains("1 threads"));
+
+        let delivery = dispatch_outgoing_message(
+            &app.http_client,
+            &mock_url,
+            "secret-tok",
+            false,
+            "gm-trail-crew",
+            "+13035550177",
+            "On my way",
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivery, MessageDelivery::Delivered);
+        assert!(
+            sent_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("On my way"))
+        );
+
+        // Immediately closed localhost port verifies non-blocking offline failure
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+        assert!(
+            sync_remote_bridge(&app.http_client, &closed_url, "")
+                .await
+                .is_err()
+        );
+        assert!(
+            dispatch_outgoing_message(
+                &app.http_client,
+                &closed_url,
+                "",
+                false,
+                "gm-trail-crew",
+                "+13035550177",
+                "Fail fast",
+            )
+            .await
+            .is_err()
+        );
+
+        // Spawn runtime router + bridge supervision loop
+        let router = build_http_router(app.clone());
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_server = tokio::spawn(async move {
+            let _ = axum::serve(http_listener, router).await;
+        });
+
+        let loop_app = app.clone();
+        let bridge_task = tokio::spawn(async move {
+            run_comms_bridge_loop(loop_app).await;
+        });
+
+        // POST /api/comms/config points runtime at our mock HTTP+WS bridge
+        let cfg_payload = serde_json::json!({
+            "gmessagesUrl": mock_url,
+            "gmessagesToken": "secret-tok",
+            "autoReadIncoming": true,
+            "btMapEnabled": false
+        })
+        .to_string();
+        let (status, _, body) = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /api/comms/config HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cfg_payload}",
+                cfg_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let cfg_snap: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cfg_snap["settings"]["gmessagesUrl"], mock_url);
+        assert_eq!(cfg_snap["settings"]["autoReadIncoming"], true);
+        assert_eq!(cfg_snap["settings"]["btMapEnabled"], false);
+
+        // Wait for WS message.received push + thread sync to land in CommsStore
+        let mut saw_ws_toast = false;
+        for _ in 0..40 {
+            {
+                let st = app.state.lock().unwrap();
+                let snap = st.comms.snapshot();
+                if snap.bridge_mode == crate::comms::BridgeMode::GoogleMessagesTailscale
+                    && snap.threads.iter().any(|t| t.id == "gm-trail-crew")
+                    && snap
+                        .incoming_toast
+                        .as_ref()
+                        .is_some_and(|t| t.body == "Coffee stop before air-down")
+                {
+                    saw_ws_toast = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            saw_ws_toast,
+            "expected bridge loop to sync HTTP threads and apply WS incoming toast"
+        );
+
+        // Pointing config at unreachable bridge falls back cleanly to Offline
+        let off_payload = serde_json::json!({
+            "gmessagesUrl": closed_url,
+            "autoReadIncoming": false,
+            "btMapEnabled": false
+        })
+        .to_string();
+        let (off_status, _, _) = raw_http_request(
+            http_addr,
+            &format!(
+                "POST /api/comms/config HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{off_payload}",
+                off_payload.len()
+            ),
+        )
+        .await;
+        assert_eq!(off_status, 200);
+
+        let mut went_offline = false;
+        for _ in 0..40 {
+            {
+                let st = app.state.lock().unwrap();
+                if st.comms.snapshot().bridge_mode == crate::comms::BridgeMode::Offline {
+                    went_offline = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(went_offline, "expected bridge loop to report Offline on closed port");
+
+        bridge_task.abort();
+        http_server.abort();
+        mock_server.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn apple_topo_grading_and_custom_mapbox_style_overrides() {
+        assert_eq!(
+            TileStyle::normalize_mapbox_style_path(" mapbox://styles/mitchell/clapple123/ "),
+            Some("mitchell/clapple123".to_string())
+        );
+        assert_eq!(
+            TileStyle::normalize_mapbox_style_path("mitchell/apple-dark"),
+            Some("mitchell/apple-dark".to_string())
+        );
+        assert_eq!(TileStyle::normalize_mapbox_style_path("invalid-single-seg"), None);
+        assert_eq!(TileStyle::normalize_mapbox_style_path("a/b/c"), None);
+        assert_eq!(TileStyle::normalize_mapbox_style_path("a/b?foo=1"), None);
+
+        let custom_url = TileStyle::TopoDark.url_for_with_override(
+            14,
+            3401,
+            6202,
+            Some("pk.test-token"),
+            Some("mapbox://styles/mitchell/apple-topo-night"),
+        );
+        assert_eq!(
+            custom_url,
+            "https://api.mapbox.com/styles/v1/mitchell/apple-topo-night/tiles/256/14/3401/6202@2x?access_token=pk.test-token"
+        );
+        assert_eq!(
+            TileStyle::TopoLight.url_for_with_override(
+                14,
+                3401,
+                6202,
+                Some("pk.test-token"),
+                None,
+            ),
+            "https://api.mapbox.com/styles/v1/mapbox/outdoors-v12/tiles/256/14/3401/6202@2x?access_token=pk.test-token"
+        );
+        let dir_light = TileStyle::TopoLight.cache_dir_name(true, Some("mitchell/apple-topo-day"));
+        let dir_dark = TileStyle::TopoDark.cache_dir_name(true, Some("mitchell/apple-topo-night"));
+        assert!(dir_light.starts_with("mb-custom-"));
+        assert_ne!(dir_light, dir_dark);
+        assert_eq!(TileStyle::TopoDark.cache_dir_name(true, None), "mb-outdoors-2x");
+
+        let luma = |px: &[u8; 4]| -> f32 {
+            0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])
+        };
+
+        // Dark Apple Maps topo palette verification
+        let mut land_d = [240, 236, 225, 255];
+        grade_apple_topo_dark_pixel(&mut land_d);
+        assert!(luma(&land_d) < 65.0, "expected dark charcoal land, got {land_d:?}");
+
+        let mut text_d = [46, 51, 58, 255];
+        grade_apple_topo_dark_pixel(&mut text_d);
+        assert!(luma(&text_d) > 180.0, "expected crisp off-white label, got {text_d:?}");
+
+        let mut park_d = [200, 228, 176, 255];
+        grade_apple_topo_dark_pixel(&mut park_d);
+        assert!(
+            park_d[1] > park_d[0] && park_d[1] > park_d[2] && luma(&park_d) < 85.0,
+            "expected deep pine park, got {park_d:?}"
+        );
+
+        let mut water_d = [122, 203, 232, 255];
+        grade_apple_topo_dark_pixel(&mut water_d);
+        assert!(
+            water_d[2] > water_d[1] && water_d[2] > water_d[0] && luma(&water_d) < 90.0,
+            "expected dark midnight-navy water, got {water_d:?}"
+        );
+
+        let mut hwy_d = [246, 160, 77, 255];
+        grade_apple_topo_dark_pixel(&mut hwy_d);
+        assert!(
+            hwy_d[0] > hwy_d[1] && hwy_d[1] > hwy_d[2],
+            "expected warm amber highway, got {hwy_d:?}"
+        );
+
+        // Light Apple Maps topo palette verification
+        let mut land_l = [240, 236, 225, 255];
+        grade_apple_topo_light_pixel(&mut land_l);
+        assert!(luma(&land_l) > 225.0, "expected bright alabaster land, got {land_l:?}");
+
+        let mut park_l = [200, 228, 176, 255];
+        grade_apple_topo_light_pixel(&mut park_l);
+        assert!(
+            park_l[1] > park_l[0] && park_l[1] > park_l[2],
+            "expected soft mint-sage park, got {park_l:?}"
+        );
+
+        let mut water_l = [122, 203, 232, 255];
+        grade_apple_topo_light_pixel(&mut water_l);
+        assert!(water_l[2] > water_l[0], "expected Apple sky-blue water, got {water_l:?}");
     }
 }

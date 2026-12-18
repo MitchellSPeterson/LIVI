@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 use gx470_canbox::state::SteeringKey;
 use gx470_runtime::bridge::{BridgeConfig, PreviewInputEvent, RuntimeHandle, RuntimeUiEvent};
+use gx470_runtime::comms::{
+    AudioRoute, BridgeMode, CallPhase, CommsSnapshot, format_call_duration, format_phone_number,
+    normalize_digits,
+};
 use gx470_runtime::gpsd::GpsFix;
 use gx470_runtime::map_state::{
     ActiveRoute, DroppedPin, MapLayer, QueuedDestination, RouteOptions, RouteWaypoint,
@@ -33,7 +37,8 @@ use crate::map_renderer::{
     CameraMode, MapCamera, SavedMapMarker, SavedMarkerKind, render_map_image,
 };
 use crate::{
-    AppWindow, Gx470MapState, Gx470State, Gx470YtmState, GxTheme, Keyboard, KeyboardMode,
+    AppWindow, CommsCallRecordItem, CommsContactItem, CommsMessageItem, CommsThreadItem,
+    Gx470CommsState, Gx470MapState, Gx470State, Gx470YtmState, GxTheme, Keyboard, KeyboardMode,
     MapAltRouteItem, MapLaneItem, MapSavedPlaceItem, MapSearchItem, MapStepItem,
     MapWaypointItem, YtmPlaylistItem, YtmTrackItem, clock,
 };
@@ -69,6 +74,8 @@ struct MapRendererState {
     press_moved: bool,
     press_seq: u64,
     camera_snapped_gps: bool,
+    multitouch_active: bool,
+    suppress_single_pan_until_up: bool,
 }
 
 thread_local! {
@@ -78,6 +85,7 @@ thread_local! {
     static YTM_ART_CACHE: RefCell<HashMap<String, (slint::Image, [u8; 3])>> =
         RefCell::new(HashMap::new());
     static YTM_LAST_SNAPSHOT: RefCell<Option<YtmSnapshot>> = const { RefCell::new(None) };
+    static COMMS_LAST_SNAPSHOT: RefCell<Option<CommsSnapshot>> = const { RefCell::new(None) };
 }
 
 fn dispatch_char_key(ui: &AppWindow, ch: SharedString) {
@@ -210,9 +218,36 @@ pub fn handle_steering_key(key: SteeringKey) -> bool {
     let Some(handle) = handle else {
         return false;
     };
-    if matches!(key, SteeringKey::Voice) {
-        handle.start_voice_listening();
-        return true;
+    match key {
+        SteeringKey::Voice => {
+            handle.start_voice_listening();
+            return true;
+        }
+        SteeringKey::PhoneAccept => {
+            let snap = handle.snapshot_comms();
+            if snap
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.phase == CallPhase::Incoming)
+            {
+                handle.comms_answer_call();
+                return true;
+            }
+            return false;
+        }
+        SteeringKey::PhoneReject => {
+            let snap = handle.snapshot_comms();
+            if snap.active_call.as_ref().is_some_and(|c| c.phase.is_live()) {
+                handle.comms_end_call();
+                return true;
+            }
+            if snap.incoming_toast.is_some() {
+                handle.comms_dismiss_toast();
+                return true;
+            }
+            return false;
+        }
+        _ => {}
     }
     if !YTM_ACTIVE.load(Ordering::Relaxed) {
         return false;
@@ -638,6 +673,220 @@ fn sync_ytm_to_slint(ui: &AppWindow, snap: &YtmSnapshot) {
     g.set_recent_searches(ModelRc::from(Rc::new(VecModel::from(recent_searches))));
 }
 
+fn filter_comms_contacts(
+    contacts: &[gx470_runtime::comms::Contact],
+    query: &str,
+) -> Vec<CommsContactItem> {
+    let trimmed = query.trim();
+    let q_lower = trimmed.to_ascii_lowercase();
+    let q_digits = normalize_digits(trimmed);
+    contacts
+        .iter()
+        .filter(|c| {
+            if q_lower.is_empty() {
+                return true;
+            }
+            c.name.to_ascii_lowercase().contains(&q_lower)
+                || c.phone_number.to_ascii_lowercase().contains(&q_lower)
+                || (!q_digits.is_empty() && normalize_digits(&c.phone_number).contains(&q_digits))
+        })
+        .map(|c| CommsContactItem {
+            id: c.id.clone().into(),
+            name: c.name.clone().into(),
+            phone_number: c.phone_number.clone().into(),
+            label: c.label.clone().into(),
+            initials: c.initials.clone().into(),
+            avatar_hue: i32::from(c.avatar_hue),
+            favorite: c.favorite,
+        })
+        .collect()
+}
+
+fn sync_comms_to_slint(ui: &AppWindow, snap: &CommsSnapshot) {
+    COMMS_LAST_SNAPSHOT.with_borrow_mut(|slot| {
+        *slot = Some(snap.clone());
+    });
+    let g = ui.global::<Gx470CommsState>();
+    g.set_bridge_status(snap.bridge_status_text.clone().into());
+    g.set_bridge_detail(snap.bridge_detail.clone().into());
+    g.set_bridge_online(!matches!(snap.bridge_mode, BridgeMode::Offline));
+    g.set_bridge_connecting(snap.bridge_connecting);
+    g.set_bt_map_enabled(snap.settings.bt_map_enabled);
+    if !g.get_settings_keyboard_open() {
+        g.set_gmessages_url(snap.settings.gmessages_url.clone().into());
+    }
+    g.set_unread_total(i32::try_from(snap.unread_total).unwrap_or(0));
+    g.set_auto_read_incoming(snap.settings.auto_read_incoming);
+    g.set_hfp_device_name(snap.settings.hfp_device_name.clone().into());
+    g.set_hfp_connected(snap.settings.hfp_connected);
+    g.set_hfp_battery_pct(i32::from(snap.settings.hfp_battery_pct.unwrap_or(0)));
+    g.set_voice_reply_active(snap.voice_reply_thread_id.is_some());
+    g.set_voice_reply_contact(snap.voice_reply_contact.clone().into());
+
+    let thread_items: Vec<CommsThreadItem> = snap
+        .threads
+        .iter()
+        .map(|t| {
+            let preview = t
+                .messages
+                .last()
+                .map(|m| {
+                    if m.outgoing {
+                        format!("You: {}", m.body)
+                    } else {
+                        m.body.clone()
+                    }
+                })
+                .unwrap_or_default();
+            CommsThreadItem {
+                id: t.id.clone().into(),
+                contact_name: t.contact_name.clone().into(),
+                phone_number: t.phone_number.clone().into(),
+                initials: t.initials.clone().into(),
+                avatar_hue: i32::from(t.avatar_hue),
+                transport: t.transport.label().into(),
+                preview: preview.into(),
+                time_label: t.last_time_label.clone().into(),
+                unread_count: i32::try_from(t.unread_count).unwrap_or(0),
+            }
+        })
+        .collect();
+    g.set_threads(ModelRc::from(Rc::new(VecModel::from(thread_items))));
+
+    let sel_tid = g.get_selected_thread_id().to_string();
+    if !sel_tid.is_empty() {
+        if let Some(t) = snap.threads.iter().find(|t| t.id == sel_tid) {
+            g.set_selected_contact_name(t.contact_name.clone().into());
+            g.set_selected_contact_phone(t.phone_number.clone().into());
+            g.set_selected_contact_initials(t.initials.clone().into());
+            g.set_selected_contact_hue(i32::from(t.avatar_hue));
+            g.set_selected_transport(t.transport.label().into());
+            let msgs: Vec<CommsMessageItem> = t
+                .messages
+                .iter()
+                .map(|m| CommsMessageItem {
+                    id: m.id.clone().into(),
+                    sender_name: m.sender_name.clone().into(),
+                    outgoing: m.outgoing,
+                    body: m.body.clone().into(),
+                    time_label: m.time_label.clone().into(),
+                    transport: m.transport.label().into(),
+                    delivery: m.delivery.label().into(),
+                })
+                .collect();
+            g.set_active_messages(ModelRc::from(Rc::new(VecModel::from(msgs))));
+        } else {
+            g.set_selected_thread_id("".into());
+            g.set_active_messages(ModelRc::from(Rc::new(
+                VecModel::<CommsMessageItem>::default(),
+            )));
+        }
+    } else {
+        g.set_active_messages(ModelRc::from(Rc::new(
+            VecModel::<CommsMessageItem>::default(),
+        )));
+    }
+
+    let query = g.get_contact_query().to_string();
+    let filtered_contacts = filter_comms_contacts(&snap.contacts, &query);
+    g.set_contacts(ModelRc::from(Rc::new(VecModel::from(filtered_contacts))));
+
+    let favorites: Vec<CommsContactItem> = snap
+        .contacts
+        .iter()
+        .filter(|c| c.favorite)
+        .map(|c| CommsContactItem {
+            id: c.id.clone().into(),
+            name: c.name.clone().into(),
+            phone_number: c.phone_number.clone().into(),
+            label: c.label.clone().into(),
+            initials: c.initials.clone().into(),
+            avatar_hue: i32::from(c.avatar_hue),
+            favorite: c.favorite,
+        })
+        .collect();
+    g.set_favorite_contacts(ModelRc::from(Rc::new(VecModel::from(favorites))));
+
+    let recents: Vec<CommsCallRecordItem> = snap
+        .recent_calls
+        .iter()
+        .map(|r| CommsCallRecordItem {
+            id: r.id.clone().into(),
+            contact_name: r.contact_name.clone().into(),
+            phone_number: r.phone_number.clone().into(),
+            initials: r.initials.clone().into(),
+            avatar_hue: i32::from(r.avatar_hue),
+            direction: r.direction.as_str().into(),
+            time_label: r.time_label.clone().into(),
+            duration_label: r.duration_label.clone().into(),
+        })
+        .collect();
+    g.set_recent_calls(ModelRc::from(Rc::new(VecModel::from(recents))));
+
+    if let Some(ref call) = snap.active_call {
+        g.set_call_phase(call.phase.as_i32());
+        g.set_call_name(call.contact_name.clone().into());
+        g.set_call_number(call.phone_number.clone().into());
+        g.set_call_label(call.phone_label.clone().into());
+        g.set_call_initials(call.initials.clone().into());
+        g.set_call_hue(i32::from(call.avatar_hue));
+        let dur = format_call_duration(call.duration_secs);
+        g.set_call_duration_text(dur.clone().into());
+        let status_text = match call.phase {
+            CallPhase::Incoming => "Incoming call".to_string(),
+            CallPhase::Dialing => "Dialing…".to_string(),
+            CallPhase::Active => {
+                if call.muted {
+                    format!("Muted · {dur}")
+                } else {
+                    format!("Connected · {dur}")
+                }
+            }
+            CallPhase::Held => format!("On Hold · {dur}"),
+            CallPhase::Idle => String::new(),
+        };
+        g.set_call_status_text(status_text.into());
+        g.set_call_muted(call.muted);
+        g.set_call_car_audio(call.audio_route == AudioRoute::CarSpeaker);
+        g.set_call_dtmf_digits(call.dtmf_digits.clone().into());
+        g.set_call_minimized(call.minimized);
+    } else {
+        g.set_call_phase(0);
+        g.set_call_name("".into());
+        g.set_call_number("".into());
+        g.set_call_label("".into());
+        g.set_call_initials("".into());
+        g.set_call_hue(0);
+        g.set_call_status_text("".into());
+        g.set_call_duration_text("00:00".into());
+        g.set_call_muted(false);
+        g.set_call_car_audio(true);
+        g.set_call_keypad_open(false);
+        g.set_call_dtmf_digits("".into());
+        g.set_call_minimized(false);
+    }
+
+    if let Some(ref toast) = snap.incoming_toast {
+        g.set_toast_visible(true);
+        g.set_toast_thread_id(toast.thread_id.clone().into());
+        g.set_toast_sender(toast.sender_name.clone().into());
+        g.set_toast_initials(toast.initials.clone().into());
+        g.set_toast_hue(i32::from(toast.avatar_hue));
+        g.set_toast_transport(toast.transport.label().into());
+        g.set_toast_body(toast.body.clone().into());
+        g.set_toast_reading(toast.reading_aloud);
+    } else {
+        g.set_toast_visible(false);
+        g.set_toast_thread_id("".into());
+        g.set_toast_sender("".into());
+        g.set_toast_initials("".into());
+        g.set_toast_hue(0);
+        g.set_toast_transport("RCS".into());
+        g.set_toast_body("".into());
+        g.set_toast_reading(false);
+    }
+}
+
 fn build_saved_markers(store: &PlacesStore) -> Vec<SavedMapMarker> {
     let mut out = Vec::with_capacity(2 + store.favorites.len());
     if let Some(ref h) = store.home {
@@ -738,15 +987,118 @@ fn render_map_now(ui: &AppWindow, force: bool) {
     });
 }
 
-fn resize_pixmap_for_viewport(st: &mut MapRendererState, lw: f32, lh: f32, scale_factor: f32) {
+fn map_pixmap_scale(st: &MapRendererState) -> (f32, f32, f32, f32) {
+    let bw = st.pixmap.width() as f32;
+    let bh = st.pixmap.height() as f32;
+    (bw, bh, bw / st.viewport.0.max(1.0), bh / st.viewport.1.max(1.0))
+}
+
+pub(crate) fn map_multitouch_begin(ui: &AppWindow) {
+    let map_st = ui.global::<Gx470MapState>();
+    map_st.set_layers_open(false);
+    map_st.set_steps_open(false);
+    map_st.set_voice_listening(false);
+    MAP_STATE.with_borrow_mut(|slot| {
+        if let Some(st) = slot {
+            st.multitouch_active = true;
+            st.suppress_single_pan_until_up = true;
+            st.camera.dragging = true;
+            st.camera.vel_x = 0.0;
+            st.camera.vel_y = 0.0;
+            st.drag_prev = None;
+            st.press_origin = None;
+            st.press_moved = true;
+            st.press_seq = st.press_seq.wrapping_add(1);
+        }
+    });
+}
+
+pub(crate) fn map_multitouch_pinch_rotate(
+    from_a: (f32, f32),
+    from_b: (f32, f32),
+    to_a: (f32, f32),
+    to_b: (f32, f32),
+    rotation_delta_deg: Option<f64>,
+) {
+    MAP_STATE.with_borrow_mut(|slot| {
+        if let Some(st) = slot {
+            let (bw, bh, sx, sy) = map_pixmap_scale(st);
+            st.camera.pinch_rotate_pan(
+                (from_a.0 * sx, from_a.1 * sy),
+                (from_b.0 * sx, from_b.1 * sy),
+                (to_a.0 * sx, to_a.1 * sy),
+                (to_b.0 * sx, to_b.1 * sy),
+                rotation_delta_deg,
+                bw,
+                bh,
+            );
+            st.dirty = true;
+        }
+    });
+}
+
+pub(crate) fn map_multitouch_pan(from: (f32, f32), to: (f32, f32)) {
+    MAP_STATE.with_borrow_mut(|slot| {
+        if let Some(st) = slot {
+            let (bw, bh, sx, sy) = map_pixmap_scale(st);
+            st.camera
+                .pan_from_to(from.0 * sx, from.1 * sy, to.0 * sx, to.1 * sy, bw, bh);
+            st.dirty = true;
+        }
+    });
+}
+
+pub(crate) fn map_multitouch_end(ui: &AppWindow, clear_single_suppress: bool) {
+    MAP_STATE.with_borrow_mut(|slot| {
+        if let Some(st) = slot {
+            st.multitouch_active = false;
+            st.camera.dragging = false;
+            st.camera.vel_x = 0.0;
+            st.camera.vel_y = 0.0;
+            st.drag_prev = None;
+            st.press_origin = None;
+            if clear_single_suppress {
+                st.suppress_single_pan_until_up = false;
+            }
+            st.dirty = true;
+        }
+    });
+    render_map_now(ui, false);
+}
+
+/// Computes the backing map pixmap dimensions for a logical viewport size and window
+/// scale factor, keeping physical-resolution framing invariant as UI scale changes.
+pub(crate) fn pixmap_dimensions_for_viewport(
+    lw: f32,
+    lh: f32,
+    scale_factor: f32,
+) -> Option<(u32, u32)> {
     if lw < 20.0 || lh < 20.0 {
-        return;
+        return None;
     }
+    let scale = scale_factor.clamp(1.0, 4.0);
+    let mut tw = f64::from(lw * scale);
+    let mut th = f64::from(lh * scale);
+    if tw > 1080.0 {
+        let r = 1080.0 / tw;
+        tw *= r;
+        th *= r;
+    }
+    if th > 1600.0 {
+        let r = 1600.0 / th;
+        tw *= r;
+        th *= r;
+    }
+    let target_w = (tw.round() as u32).clamp(320, 1080);
+    let target_h = (th.round() as u32).clamp(240, 1600);
+    Some((target_w, target_h))
+}
+
+fn resize_pixmap_for_viewport(st: &mut MapRendererState, lw: f32, lh: f32, scale_factor: f32) {
+    let Some((target_w, target_h)) = pixmap_dimensions_for_viewport(lw, lh, scale_factor) else {
+        return;
+    };
     st.viewport = (lw, lh);
-    let scale = scale_factor.clamp(1.0, 2.0);
-    let target_w = (lw * scale).round().clamp(320.0, 1080.0) as u32;
-    let target_h = ((f64::from(target_w) * f64::from(lh) / f64::from(lw)).round() as u32)
-        .clamp(240, 1600);
     if st.pixmap.width() != target_w || st.pixmap.height() != target_h {
         if let Some(pm) = Pixmap::new(target_w, target_h) {
             st.pixmap = pm;
@@ -1136,6 +1488,7 @@ fn apply_runtime_event(ui: &AppWindow, ev: RuntimeUiEvent) {
             yg.set_voice_listening(listening);
             yg.set_voice_status(status_s);
         }
+        RuntimeUiEvent::CommsUpdated(snap) => sync_comms_to_slint(ui, &snap),
     }
 }
 
@@ -1194,7 +1547,7 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
 
     let init_gps = handle.current_gps();
     let tiles = handle.tile_cache();
-    let init_scale = ui.window().scale_factor().clamp(1.0, 2.0);
+    let init_scale = ui.window().scale_factor().clamp(1.0, 4.0);
     let init_w = (540.0 * init_scale).round().clamp(320.0, 1080.0) as u32;
     let init_h = (740.0 * init_scale).round().clamp(240.0, 1600.0) as u32;
     let initial_pixmap = Pixmap::new(init_w, init_h).expect("initial map pixmap");
@@ -1259,6 +1612,8 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
             press_moved: false,
             press_seq: 0,
             camera_snapped_gps,
+            multitouch_active: false,
+            suppress_single_pan_until_up: false,
         });
     });
 
@@ -1269,6 +1624,7 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
 
     sync_gps_to_slint(ui, &init_gps);
     sync_ytm_to_slint(ui, &handle.snapshot_ytm());
+    sync_comms_to_slint(ui, &handle.snapshot_comms());
 
     // Subscribe to tile completion notifications (coalesced into 16ms frame loop)
     {
@@ -1358,6 +1714,10 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
         map_st.on_pan_start(move |lx, ly| {
             let seq = MAP_STATE.with_borrow_mut(|slot| {
                 if let Some(st) = slot {
+                    if st.multitouch_active {
+                        return None;
+                    }
+                    st.suppress_single_pan_until_up = false;
                     st.camera.dragging = true;
                     st.camera.vel_x = 0.0;
                     st.camera.vel_y = 0.0;
@@ -1396,11 +1756,12 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
         });
     }
     {
-        let weak = ui.as_weak();
         map_st.on_pan_move(move |lx, ly| {
-            let mut should_render_now = false;
             MAP_STATE.with_borrow_mut(|slot| {
                 if let Some(st) = slot {
+                    if st.multitouch_active || st.suppress_single_pan_until_up {
+                        return;
+                    }
                     if let Some((ox, oy)) = st.press_origin
                         && (lx - ox).hypot(ly - oy) > 10.0
                     {
@@ -1429,14 +1790,10 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
                         st.camera.vel_x = st.camera.vel_x * 0.45 + inst_vx * 0.55;
                         st.camera.vel_y = st.camera.vel_y * 0.45 + inst_vy * 0.55;
                         st.dirty = true;
-                        should_render_now = st.last_render.elapsed() >= Duration::from_millis(14);
                     }
                     st.drag_prev = Some((lx, ly, now));
                 }
             });
-            if should_render_now && let Some(ui) = weak.upgrade() {
-                render_map_now(&ui, false);
-            }
         });
     }
     {
@@ -1449,6 +1806,17 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
             }
             let tap_action = MAP_STATE.with_borrow_mut(|slot| {
                 let st = slot.as_mut()?;
+                if st.suppress_single_pan_until_up {
+                    st.suppress_single_pan_until_up = false;
+                    st.press_origin = None;
+                    st.press_moved = false;
+                    st.press_seq = st.press_seq.wrapping_add(1);
+                    st.drag_prev = None;
+                    if !st.multitouch_active {
+                        st.camera.dragging = false;
+                    }
+                    return None;
+                }
                 let clean_tap = !st.press_moved && st.press_origin.is_some();
                 let action = if clean_tap {
                     let bw = st.pixmap.width() as f32;
@@ -1545,19 +1913,13 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
         });
     }
     {
-        let weak = ui.as_weak();
         map_st.on_wheel_zoom(move |delta_y| {
-            let mut should_render_now = false;
             MAP_STATE.with_borrow_mut(|slot| {
                 if let Some(st) = slot {
                     st.camera.zoom_by((f64::from(delta_y) * 0.004).clamp(-0.6, 0.6));
                     st.dirty = true;
-                    should_render_now = st.last_render.elapsed() >= Duration::from_millis(14);
                 }
             });
-            if should_render_now && let Some(ui) = weak.upgrade() {
-                render_map_now(&ui, false);
-            }
         });
     }
 
@@ -2313,6 +2675,357 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
         _ => {}
     }
 
+    // Communications UI callbacks
+    let comms_st = ui.global::<Gx470CommsState>();
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_select_thread(move |tid| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Gx470CommsState>()
+                    .set_selected_thread_id(tid.clone());
+            }
+            h.comms_mark_thread_read(tid.to_string());
+            if let Some(ui) = weak.upgrade() {
+                sync_comms_to_slint(&ui, &h.snapshot_comms());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        comms_st.on_close_thread(move || {
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                g.set_selected_thread_id("".into());
+                g.set_compose_text("".into());
+                g.set_keyboard_open(false);
+                if let Some(snap) = COMMS_LAST_SNAPSHOT.with_borrow(|s| s.clone()) {
+                    sync_comms_to_slint(&ui, &snap);
+                }
+            }
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_send_message(move |tid, body| {
+            let trimmed = body.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                g.set_compose_text("".into());
+                g.set_keyboard_open(false);
+            }
+            h.comms_send_message(tid.to_string(), trimmed);
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_send_quick_reply(move |tid, body| {
+            let trimmed = body.trim().to_string();
+            if !trimmed.is_empty() {
+                h.comms_send_message(tid.to_string(), trimmed);
+            }
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_start_voice_reply(move |tid| {
+            h.comms_start_voice_reply(tid.to_string());
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_cancel_voice_reply(move || {
+            h.comms_cancel_voice_reply();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_read_thread_aloud(move |tid| {
+            h.comms_read_message_aloud(tid.to_string());
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_open_message_for_contact(move |name, phone| {
+            let tid = h.comms_open_or_create_thread(name.to_string(), phone.to_string());
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Gx470MapState>().set_keyboard_open(false);
+                ui.global::<Gx470YtmState>().set_keyboard_open(false);
+                let shell = ui.global::<Gx470State>();
+                shell.set_show_home(false);
+                shell.set_show_map(false);
+                shell.set_show_comms(true);
+                let g = ui.global::<Gx470CommsState>();
+                g.set_active_tab(0);
+                g.set_selected_thread_id(tid.into());
+                g.set_keyboard_open(false);
+                sync_comms_to_slint(&ui, &h.snapshot_comms());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        comms_st.on_filter_contacts(move |q| {
+            if let Some(ui) = weak.upgrade() {
+                let items = COMMS_LAST_SNAPSHOT.with_borrow(|slot| {
+                    slot.as_ref()
+                        .map(|snap| filter_comms_contacts(&snap.contacts, q.as_str()))
+                        .unwrap_or_default()
+                });
+                ui.global::<Gx470CommsState>()
+                    .set_contacts(ModelRc::from(Rc::new(VecModel::from(items))));
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        comms_st.on_dial_append(move |ch| {
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                let mut cur = g.get_dial_digits().to_string();
+                if cur.len() < 20 {
+                    cur.push_str(ch.as_str());
+                    g.set_dial_formatted(format_phone_number(&cur).into());
+                    g.set_dial_digits(cur.into());
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        comms_st.on_dial_backspace(move || {
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                let mut cur = g.get_dial_digits().to_string();
+                cur.pop();
+                g.set_dial_formatted(format_phone_number(&cur).into());
+                g.set_dial_digits(cur.into());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        comms_st.on_dial_clear(move || {
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                g.set_dial_digits("".into());
+                g.set_dial_formatted("".into());
+            }
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_start_call(move |target| {
+            let trimmed = target.trim().to_string();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                g.set_keyboard_open(false);
+                if g.get_dial_digits().as_str() == trimmed {
+                    g.set_dial_digits("".into());
+                    g.set_dial_formatted("".into());
+                }
+            }
+            h.comms_dial(trimmed);
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_answer_call(move || {
+            h.comms_answer_call();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_end_call(move || {
+            h.comms_end_call();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_decline_with_text(move |body| {
+            h.comms_decline_with_text(body.to_string());
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_toggle_call_mute(move || {
+            h.comms_toggle_mute();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_toggle_call_audio_route(move || {
+            h.comms_toggle_audio_route();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_send_dtmf(move |digit| {
+            h.comms_send_dtmf(digit.to_string());
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_set_call_minimized(move |min| {
+            h.comms_set_call_minimized(min);
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_read_toast_aloud(move || {
+            if let Some(ui) = weak.upgrade() {
+                let tid = ui
+                    .global::<Gx470CommsState>()
+                    .get_toast_thread_id()
+                    .to_string();
+                if !tid.is_empty() {
+                    h.comms_read_message_aloud(tid);
+                }
+            }
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_reply_toast_by_voice(move || {
+            if let Some(ui) = weak.upgrade() {
+                let tid = ui
+                    .global::<Gx470CommsState>()
+                    .get_toast_thread_id()
+                    .to_string();
+                if !tid.is_empty() {
+                    h.comms_dismiss_toast();
+                    h.comms_start_voice_reply(tid);
+                }
+            }
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_quick_reply_toast(move |body| {
+            if let Some(ui) = weak.upgrade() {
+                let tid = ui
+                    .global::<Gx470CommsState>()
+                    .get_toast_thread_id()
+                    .to_string();
+                if !tid.is_empty() {
+                    h.comms_send_message(tid, body.to_string());
+                }
+            }
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_open_toast_thread(move || {
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                let tid = g.get_toast_thread_id().to_string();
+                if !tid.is_empty() {
+                    h.comms_mark_thread_read(tid.clone());
+                    ui.global::<Gx470MapState>().set_keyboard_open(false);
+                    ui.global::<Gx470YtmState>().set_keyboard_open(false);
+                    let shell = ui.global::<Gx470State>();
+                    shell.set_show_home(false);
+                    shell.set_show_map(false);
+                    shell.set_show_comms(true);
+                    g.set_active_tab(0);
+                    g.set_selected_thread_id(tid.into());
+                    g.set_keyboard_open(false);
+                    sync_comms_to_slint(&ui, &h.snapshot_comms());
+                }
+            }
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_dismiss_toast(move || {
+            h.comms_dismiss_toast();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_set_auto_read(move |on| {
+            h.comms_set_auto_read(on);
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_simulate_incoming_text(move || {
+            h.comms_simulate_incoming_text();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_simulate_incoming_call(move || {
+            h.comms_simulate_incoming_call();
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_save_bridge_config(move |url, auto_read, bt_map| {
+            h.comms_update_config(url.to_string(), None, bt_map, auto_read);
+        });
+    }
+    {
+        let h = handle.clone();
+        comms_st.on_reconnect_bridge(move || {
+            h.comms_trigger_reconnect();
+        });
+    }
+    {
+        let h = handle.clone();
+        let weak = ui.as_weak();
+        comms_st.on_clear_bridge_url(move || {
+            if let Some(ui) = weak.upgrade() {
+                let g = ui.global::<Gx470CommsState>();
+                g.set_gmessages_url("".into());
+                g.set_settings_keyboard_open(false);
+                h.comms_update_config(
+                    String::new(),
+                    None,
+                    g.get_bt_map_enabled(),
+                    g.get_auto_read_incoming(),
+                );
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        comms_st.on_type_char(move |ch| {
+            if let Some(ui) = weak.upgrade() {
+                dispatch_char_key(&ui, ch);
+            }
+        });
+    }
+
+    match std::env::var("GX470_COMMS_DEMO").ok().as_deref() {
+        Some("incoming-call") => {
+            handle.comms_simulate_incoming_call();
+        }
+        Some("active-call") => {
+            handle.comms_dial("Alex Rivera".to_string());
+        }
+        Some("incoming-text") => {
+            handle.comms_simulate_incoming_text();
+        }
+        Some("phone") => {
+            comms_st.set_active_tab(1);
+        }
+        _ => {}
+    }
+
     // Live interactive browser preview mirror (`/preview` on :18470)
     if preview || std::env::var("GX470_UI_WEB_PREVIEW").is_ok_and(|v| v == "1") {
         let preview_timer = Timer::default();
@@ -2379,4 +3092,27 @@ pub fn wire(ui: &AppWindow, rt: &tokio::runtime::Handle, preview: bool) -> Runti
     }
 
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixmap_dimensions_stay_invariant_across_ui_scales() {
+        for (lw, lh, scale) in [
+            (1080.0, 1920.0, 1.0),
+            (864.0, 1536.0, 1.25),
+            (720.0, 1280.0, 1.5),
+            (540.0, 960.0, 2.0),
+            (432.0, 768.0, 2.5),
+        ] {
+            assert_eq!(
+                pixmap_dimensions_for_viewport(lw, lh, scale),
+                Some((900, 1600)),
+                "mismatch for logical ({lw}x{lh}) at scale {scale}"
+            );
+        }
+        assert_eq!(pixmap_dimensions_for_viewport(10.0, 960.0, 1.25), None);
+    }
 }
