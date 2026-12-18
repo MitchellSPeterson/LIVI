@@ -23,17 +23,49 @@ pub enum TileStyle {
     VectorLightLabels,
     Satellite,
     SatelliteLabels,
-    Topo,
+    TopoLight,
+    TopoDark,
 }
 
 impl TileStyle {
+    pub fn normalize_mapbox_style_path(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let stripped = trimmed
+            .strip_prefix("mapbox://styles/")
+            .unwrap_or(trimmed)
+            .trim_matches('/');
+        let (owner, style_id) = stripped.split_once('/')?;
+        if owner.is_empty()
+            || style_id.is_empty()
+            || style_id.contains('/')
+            || stripped.chars().any(|c| c.is_whitespace() || c == '?' || c == '#')
+        {
+            return None;
+        }
+        Some(format!("{owner}/{style_id}"))
+    }
+
+    pub fn custom_mapbox_style(self) -> Option<String> {
+        let var_name = match self {
+            Self::TopoLight => "GX470_MAPBOX_TOPO_LIGHT_STYLE",
+            Self::TopoDark => "GX470_MAPBOX_TOPO_DARK_STYLE",
+            _ => return None,
+        };
+        std::env::var(var_name)
+            .ok()
+            .and_then(|v| Self::normalize_mapbox_style_path(&v))
+    }
+
     pub fn cache_key_for(self, mapbox: bool) -> &'static str {
         if mapbox {
             match self {
                 Self::VectorDark => "mb-dark-v11-2x",
                 Self::VectorLight => "mb-light-v11-2x",
                 Self::Satellite => "mb-sat-streets-2x",
-                Self::Topo => "mb-outdoors-2x",
+                Self::TopoLight | Self::TopoDark => "mb-outdoors-2x",
                 Self::VectorDarkLabels => "esri-dark-ref",
                 Self::VectorLightLabels => "esri-light-ref",
                 Self::SatelliteLabels => "esri-trans",
@@ -46,9 +78,21 @@ impl TileStyle {
                 Self::VectorLightLabels => "esri-light-ref",
                 Self::Satellite => "esri-sat",
                 Self::SatelliteLabels => "esri-trans",
-                Self::Topo => "esri-topo",
+                Self::TopoLight | Self::TopoDark => "esri-topo",
             }
         }
+    }
+
+    pub fn cache_dir_name(self, mapbox: bool, custom_style: Option<&str>) -> String {
+        if mapbox && let Some(path) = custom_style.and_then(Self::normalize_mapbox_style_path) {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in path.as_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            return format!("mb-custom-{hash:016x}");
+        }
+        self.cache_key_for(mapbox).to_string()
     }
 
     pub fn cache_key(self) -> &'static str {
@@ -58,7 +102,11 @@ impl TileStyle {
     pub fn max_zoom_for(self, mapbox: bool) -> u8 {
         if mapbox {
             match self {
-                Self::VectorDark | Self::VectorLight | Self::Satellite | Self::Topo => 18,
+                Self::VectorDark
+                | Self::VectorLight
+                | Self::Satellite
+                | Self::TopoLight
+                | Self::TopoDark => 18,
                 Self::VectorDarkLabels | Self::VectorLightLabels | Self::SatelliteLabels => 16,
             }
         } else {
@@ -68,7 +116,7 @@ impl TileStyle {
                 | Self::VectorLight
                 | Self::VectorLightLabels
                 | Self::SatelliteLabels => 16,
-                Self::Satellite | Self::Topo => 18,
+                Self::Satellite | Self::TopoLight | Self::TopoDark => 18,
             }
         }
     }
@@ -77,19 +125,31 @@ impl TileStyle {
         self.max_zoom_for(false)
     }
 
-    pub fn url_for(self, z: u8, x: u32, y: u32, mapbox_token: Option<&str>) -> String {
-        if let Some(token) = mapbox_token.map(str::trim).filter(|t| !t.is_empty())
-            && let Some(mb_style) = match self {
+    pub fn url_for_with_override(
+        self,
+        z: u8,
+        x: u32,
+        y: u32,
+        mapbox_token: Option<&str>,
+        custom_style: Option<&str>,
+    ) -> String {
+        if let Some(token) = mapbox_token.map(str::trim).filter(|t| !t.is_empty()) {
+            if let Some(custom) = custom_style.and_then(Self::normalize_mapbox_style_path) {
+                return format!(
+                    "https://api.mapbox.com/styles/v1/{custom}/tiles/256/{z}/{x}/{y}@2x?access_token={token}"
+                );
+            }
+            if let Some(mb_style) = match self {
                 Self::VectorDark => Some("dark-v11"),
                 Self::VectorLight => Some("light-v11"),
                 Self::Satellite => Some("satellite-streets-v12"),
-                Self::Topo => Some("outdoors-v12"),
+                Self::TopoLight | Self::TopoDark => Some("outdoors-v12"),
                 Self::VectorDarkLabels | Self::VectorLightLabels | Self::SatelliteLabels => None,
+            } {
+                return format!(
+                    "https://api.mapbox.com/styles/v1/mapbox/{mb_style}/tiles/256/{z}/{x}/{y}@2x?access_token={token}"
+                );
             }
-        {
-            return format!(
-                "https://api.mapbox.com/styles/v1/mapbox/{mb_style}/tiles/256/{z}/{x}/{y}@2x?access_token={token}"
-            );
         }
         let svc = match self {
             Self::VectorDark => "Canvas/World_Dark_Gray_Base",
@@ -98,11 +158,16 @@ impl TileStyle {
             Self::VectorLightLabels => "Canvas/World_Light_Gray_Reference",
             Self::Satellite => "World_Imagery",
             Self::SatelliteLabels => "Reference/World_Transportation",
-            Self::Topo => "World_Topo_Map",
+            Self::TopoLight | Self::TopoDark => "World_Topo_Map",
         };
         format!(
             "https://server.arcgisonline.com/ArcGIS/rest/services/{svc}/MapServer/tile/{z}/{y}/{x}"
         )
+    }
+
+    pub fn url_for(self, z: u8, x: u32, y: u32, mapbox_token: Option<&str>) -> String {
+        let custom = self.custom_mapbox_style();
+        self.url_for_with_override(z, x, y, mapbox_token, custom.as_deref())
     }
 
     pub fn url(self, z: u8, x: u32, y: u32) -> String {
@@ -327,16 +392,28 @@ impl TileCache {
         let client = self.client.clone();
         let tx = self.tile_ready_tx.clone();
         let mapbox_token = self.mapbox_token.clone();
+        let custom_style = if uses_mapbox {
+            key.style.custom_mapbox_style()
+        } else {
+            None
+        };
         let disk_path = self
             .cache_dir
-            .join(key.style.cache_key_for(uses_mapbox))
+            .join(key.style.cache_dir_name(uses_mapbox, custom_style.as_deref()))
             .join(key.z.to_string())
             .join(key.x.to_string())
             .join(format!("{}.tile", key.y));
 
         rt.spawn(async move {
-            let result =
-                fetch_or_load_tile(&client, &sem, &disk_path, key, mapbox_token).await;
+            let result = fetch_or_load_tile(
+                &client,
+                &sem,
+                &disk_path,
+                key,
+                mapbox_token,
+                custom_style,
+            )
+            .await;
             {
                 let mut guard = inner.lock().expect("tile cache lock");
                 guard.in_flight.remove(&key);
@@ -427,13 +504,16 @@ async fn fetch_or_load_tile(
     disk_path: &PathBuf,
     key: TileKey,
     mapbox_token: Option<Arc<String>>,
+    custom_style: Option<String>,
 ) -> Result<DecodedTile, String> {
     let uses_mapbox = mapbox_token.is_some();
+    let is_custom = custom_style.is_some();
     if let Ok(bytes) = tokio::fs::read(disk_path).await {
         let style = key.style;
-        if let Ok(Ok(decoded)) =
-            tokio::task::spawn_blocking(move || decode_tile_bytes(style, &bytes, uses_mapbox))
-                .await
+        if let Ok(Ok(decoded)) = tokio::task::spawn_blocking(move || {
+            decode_tile_bytes(style, &bytes, uses_mapbox, is_custom)
+        })
+        .await
         {
             return Ok(decoded);
         }
@@ -444,9 +524,13 @@ async fn fetch_or_load_tile(
         .await
         .map_err(|e| format!("semaphore error: {e}"))?;
 
-    let url = key
-        .style
-        .url_for(key.z, key.x, key.y, mapbox_token.as_deref().map(String::as_str));
+    let url = key.style.url_for_with_override(
+        key.z,
+        key.x,
+        key.y,
+        mapbox_token.as_deref().map(String::as_str),
+        custom_style.as_deref(),
+    );
     let resp = client
         .get(&url)
         .send()
@@ -461,7 +545,7 @@ async fn fetch_or_load_tile(
     let style = key.style;
     let decoded = tokio::task::spawn_blocking({
         let raw = bytes.clone();
-        move || decode_tile_bytes(style, &raw, uses_mapbox)
+        move || decode_tile_bytes(style, &raw, uses_mapbox, is_custom)
     })
     .await
     .map_err(|e| format!("decode join: {e}"))??;
@@ -532,6 +616,203 @@ fn grade_mapbox_dark_pixel(px: &mut [u8]) {
     }
 }
 
+#[inline]
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32, f32) {
+    let rf = r / 255.0;
+    let gf = g / 255.0;
+    let bf = b / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let l = 0.5 * (max + min);
+    if d < 1e-5 {
+        return (0.0, 0.0, l, d);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min).max(1e-5)
+    } else {
+        d / (max + min).max(1e-5)
+    };
+    let h = 60.0
+        * if (max - rf).abs() < 1e-6 {
+            ((gf - bf) / d).rem_euclid(6.0)
+        } else if (max - gf).abs() < 1e-6 {
+            (bf - rf) / d + 2.0
+        } else {
+            (rf - gf) / d + 4.0
+        };
+    (h.rem_euclid(360.0), s, l, d)
+}
+
+#[inline]
+fn hue_to_rgb_chan(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    } else if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+#[inline]
+fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> [f32; 3] {
+    if s <= 1e-5 {
+        let v = l.clamp(0.0, 1.0) * 255.0;
+        return [v, v, v];
+    }
+    let h = h_deg.rem_euclid(360.0) / 360.0;
+    let sc = s.clamp(0.0, 1.0);
+    let lc = l.clamp(0.0, 1.0);
+    let q = if lc < 0.5 {
+        lc * (1.0 + sc)
+    } else {
+        lc + sc - lc * sc
+    };
+    let p = 2.0 * lc - q;
+    [
+        hue_to_rgb_chan(p, q, h + 1.0 / 3.0) * 255.0,
+        hue_to_rgb_chan(p, q, h) * 255.0,
+        hue_to_rgb_chan(p, q, h - 1.0 / 3.0) * 255.0,
+    ]
+}
+
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+#[inline]
+fn hue_weight(h_deg: f32, center_deg: f32, half_width_deg: f32) -> f32 {
+    let mut diff = (h_deg - center_deg).abs();
+    if diff > 180.0 {
+        diff = 360.0 - diff;
+    }
+    smoothstep01(1.0 - diff / half_width_deg)
+}
+
+/// Grades light topo tiles toward Apple Maps Day mode (warm alabaster land, mint-sage parks, sky water)
+/// while keeping contours, hillshading, trails, and crisp labels intact.
+pub fn grade_apple_topo_light_pixel(px: &mut [u8]) {
+    let r = f32::from(px[0]);
+    let g = f32::from(px[1]);
+    let b = f32::from(px[2]);
+    let (h, s, l, d) = rgb_to_hsl(r, g, b);
+
+    // Gentle low-chroma alabaster land polish (#f4f2ec)
+    if d <= 0.11 && l > 0.72 {
+        let blend = smoothstep01((l - 0.72) / 0.22) * 0.42;
+        let nr = r + (245.0 - r) * blend;
+        let ng = g + (243.0 - g) * blend;
+        let nb = b + (238.0 - b) * blend;
+        px[0] = nr.clamp(0.0, 255.0) as u8;
+        px[1] = ng.clamp(0.0, 255.0) as u8;
+        px[2] = nb.clamp(0.0, 255.0) as u8;
+        return;
+    }
+
+    let sat_gate = smoothstep01((d - 0.08) / 0.10);
+    if sat_gate <= 0.0 {
+        return;
+    }
+
+    let w_park = hue_weight(h, 108.0, 50.0);
+    let w_water = hue_weight(h, 200.0, 34.0);
+    if w_park > 0.01 && w_park >= w_water {
+        let target = hsl_to_rgb(
+            h + (126.0 - h) * 0.65 * w_park,
+            (s * 0.88).clamp(0.20, 0.62),
+            l.clamp(0.22, 0.88),
+        );
+        let m = sat_gate * w_park;
+        px[0] = (r + (target[0] - r) * m).clamp(0.0, 255.0) as u8;
+        px[1] = (g + (target[1] - g) * m).clamp(0.0, 255.0) as u8;
+        px[2] = (b + (target[2] - b) * m).clamp(0.0, 255.0) as u8;
+    } else if w_water > 0.01 {
+        let target = hsl_to_rgb(
+            h + (208.0 - h) * 0.72 * w_water,
+            (s * 0.92).clamp(0.28, 0.78),
+            (l + 0.03 * w_water).clamp(0.20, 0.84),
+        );
+        let m = sat_gate * w_water;
+        px[0] = (r + (target[0] - r) * m).clamp(0.0, 255.0) as u8;
+        px[1] = (g + (target[1] - g) * m).clamp(0.0, 255.0) as u8;
+        px[2] = (b + (target[2] - b) * m).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Grades light topo tiles into Apple Maps Night mode (obsidian charcoal terrain, deep pine parks,
+/// midnight-navy water, warm amber highways, and bright silver-white contours/labels).
+pub fn grade_apple_topo_dark_pixel(px: &mut [u8]) {
+    let r = f32::from(px[0]);
+    let g = f32::from(px[1]);
+    let b = f32::from(px[2]);
+    let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+
+    let tl = if lum <= 0.35 {
+        0.92 - (lum / 0.35) * 0.27
+    } else if lum <= 0.68 {
+        0.65 - ((lum - 0.35) / 0.33) * 0.37
+    } else if lum <= 0.93 {
+        0.28 - ((lum - 0.68) / 0.25) * 0.145
+    } else {
+        0.135 - ((lum - 0.93) / 0.07).clamp(0.0, 1.0) * 0.035
+    };
+
+    let nr = tl * 255.0 * 0.93;
+    let ng = tl * 255.0 * 0.97;
+    let nb = tl * 255.0 * 1.07;
+
+    let (h, s, _l, d) = rgb_to_hsl(r, g, b);
+    let smooth_sat = ((d - 0.075) / 0.10).clamp(0.0, 1.0);
+    if smooth_sat <= 0.0 {
+        px[0] = nr.clamp(0.0, 255.0) as u8;
+        px[1] = ng.clamp(0.0, 255.0) as u8;
+        px[2] = nb.clamp(0.0, 255.0) as u8;
+        return;
+    }
+
+    let w_water = hue_weight(h, 202.0, 38.0);
+    let w_park = hue_weight(h, 108.0, 52.0);
+    let w_hwy = hue_weight(h, 34.0, 30.0);
+
+    let water_rgb = hsl_to_rgb(212.0, 0.56, (0.14 + (1.0 - lum) * 0.28).clamp(0.14, 0.56));
+    let park_rgb = hsl_to_rgb(142.0, 0.38, (0.15 + (1.0 - lum) * 0.30).clamp(0.15, 0.58));
+    let hwy_rgb = hsl_to_rgb(
+        34.0,
+        (s * 0.66).clamp(0.36, 0.62),
+        (0.38 + (1.0 - lum) * 0.22).clamp(0.36, 0.62),
+    );
+    let other_rgb = hsl_to_rgb(
+        h,
+        (s * 0.72).clamp(0.15, 0.72),
+        (0.24 + (1.0 - lum) * 0.42).clamp(0.22, 0.74),
+    );
+
+    let w_sum = w_water + w_park + w_hwy;
+    let inv = if w_sum > 1.0 { 1.0 / w_sum } else { 1.0 };
+    let ww = w_water * inv;
+    let wp = w_park * inv;
+    let wh = w_hwy * inv;
+    let wo = (1.0 - (ww + wp + wh)).max(0.0);
+
+    let cr = water_rgb[0] * ww + park_rgb[0] * wp + hwy_rgb[0] * wh + other_rgb[0] * wo;
+    let cg = water_rgb[1] * ww + park_rgb[1] * wp + hwy_rgb[1] * wh + other_rgb[1] * wo;
+    let cb = water_rgb[2] * ww + park_rgb[2] * wp + hwy_rgb[2] * wh + other_rgb[2] * wo;
+
+    px[0] = (nr + (cr - nr) * smooth_sat).clamp(0.0, 255.0) as u8;
+    px[1] = (ng + (cg - ng) * smooth_sat).clamp(0.0, 255.0) as u8;
+    px[2] = (nb + (cb - nb) * smooth_sat).clamp(0.0, 255.0) as u8;
+}
+
 /// Edge-thresholded 3x3 micro-unsharp mask run once at decode time to crisp JPEG street labels.
 fn apply_micro_sharpen(rgba: &mut [u8], w: usize, h: usize, amount: f32, threshold: i32) {
     if w < 3 || h < 3 {
@@ -562,40 +843,74 @@ fn apply_micro_sharpen(rgba: &mut [u8], w: usize, h: usize, amount: f32, thresho
     }
 }
 
-fn decode_tile_bytes(style: TileStyle, bytes: &[u8], mapbox: bool) -> Result<DecodedTile, String> {
+fn decode_tile_bytes(
+    style: TileStyle,
+    bytes: &[u8],
+    mapbox: bool,
+    custom_style: bool,
+) -> Result<DecodedTile, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("image decode: {e}"))?;
     let mut rgba8 = img.to_rgba8();
     let (width, height) = rgba8.dimensions();
     if width == 0 || height == 0 {
         return Err("empty tile image".to_string());
     }
-    if mapbox {
-        if matches!(style, TileStyle::VectorDark) {
-            for px in rgba8.as_mut().chunks_exact_mut(4) {
-                grade_mapbox_dark_pixel(px);
-            }
-        }
-    } else {
-        match style {
-            TileStyle::VectorDark => {
-                for px in rgba8.as_mut().chunks_exact_mut(4) {
-                    grade_tesla_night_pixel(px);
-                }
-                apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.45, 6);
-            }
-            TileStyle::VectorLight | TileStyle::Topo => {
-                apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.45, 6);
-            }
-            TileStyle::VectorDarkLabels => {
-                for px in rgba8.as_mut().chunks_exact_mut(4) {
-                    if px[3] > 0 {
-                        px[0] = (f32::from(px[0]) * 1.25).clamp(0.0, 255.0) as u8;
-                        px[1] = (f32::from(px[1]) * 1.25).clamp(0.0, 255.0) as u8;
-                        px[2] = (f32::from(px[2]) * 1.25).clamp(0.0, 255.0) as u8;
+    if !custom_style {
+        if mapbox {
+            match style {
+                TileStyle::VectorDark => {
+                    for px in rgba8.as_mut().chunks_exact_mut(4) {
+                        grade_mapbox_dark_pixel(px);
                     }
                 }
+                TileStyle::TopoLight => {
+                    for px in rgba8.as_mut().chunks_exact_mut(4) {
+                        grade_apple_topo_light_pixel(px);
+                    }
+                    apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.30, 8);
+                }
+                TileStyle::TopoDark => {
+                    for px in rgba8.as_mut().chunks_exact_mut(4) {
+                        grade_apple_topo_dark_pixel(px);
+                    }
+                    apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.35, 7);
+                }
+                _ => {}
             }
-            TileStyle::VectorLightLabels | TileStyle::SatelliteLabels | TileStyle::Satellite => {}
+        } else {
+            match style {
+                TileStyle::VectorDark => {
+                    for px in rgba8.as_mut().chunks_exact_mut(4) {
+                        grade_tesla_night_pixel(px);
+                    }
+                    apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.45, 6);
+                }
+                TileStyle::VectorLight => {
+                    apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.45, 6);
+                }
+                TileStyle::TopoLight => {
+                    for px in rgba8.as_mut().chunks_exact_mut(4) {
+                        grade_apple_topo_light_pixel(px);
+                    }
+                    apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.45, 6);
+                }
+                TileStyle::TopoDark => {
+                    for px in rgba8.as_mut().chunks_exact_mut(4) {
+                        grade_apple_topo_dark_pixel(px);
+                    }
+                    apply_micro_sharpen(rgba8.as_mut(), width as usize, height as usize, 0.35, 7);
+                }
+                TileStyle::VectorDarkLabels => {
+                    for px in rgba8.as_mut().chunks_exact_mut(4) {
+                        if px[3] > 0 {
+                            px[0] = (f32::from(px[0]) * 1.25).clamp(0.0, 255.0) as u8;
+                            px[1] = (f32::from(px[1]) * 1.25).clamp(0.0, 255.0) as u8;
+                            px[2] = (f32::from(px[2]) * 1.25).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                TileStyle::VectorLightLabels | TileStyle::SatelliteLabels | TileStyle::Satellite => {}
+            }
         }
     }
 

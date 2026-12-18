@@ -26,12 +26,14 @@ import { Gx470HomeView } from "gx470_home.slint";
 import { Gx470MapView, Gx470MapState, MapSearchItem, MapSavedPlaceItem, MapStepItem, MapAltRouteItem, MapWaypointItem, MapLaneItem } from "gx470_map.slint";
 import { Gx470MediaView } from "gx470_media.slint";
 import { Gx470YtmState, YtmPlaylistItem, YtmTrackItem } from "gx470_ytm.slint";
+import { Gx470CommsView, Gx470CommsState, CommsThreadItem, CommsMessageItem, CommsContactItem, CommsCallRecordItem } from "gx470_comms.slint";
+import { Gx470CallOverlay, Gx470MessageToast } from "gx470_comms_overlays.slint";
 import { Gx470ProjectionView } from "gx470_projection.slint";
 import { Gx470CameraView } from "gx470_camera.slint";
 import { Gx470SettingsView } from "gx470_settings.slint";
 import { Gx470ClimateDock } from "climate_dock.slint";
 
-export { Theme, Ui, Focus, FocusZone, Page, PhoneState, TabData, TouchPhase, SpectrumState, SettingsState, ScreenKind, RowData, RowKind, PickData, KnobData, WheelData, MediaSource, MediaText, Press, DabState, StationData, SourceData, OverlayState, MaskData, ViewArea, TouchCalibrationState, Keyboard, KeyboardMode, KeyKind, KeyData, KeyRow, InteractionState, InteractionChoice, GxTheme, Gx470State, Gx470MapState, MapSearchItem, MapSavedPlaceItem, MapStepItem, MapAltRouteItem, MapWaypointItem, MapLaneItem, Gx470YtmState, YtmPlaylistItem, YtmTrackItem }
+export { Theme, Ui, Focus, FocusZone, Page, PhoneState, TabData, TouchPhase, SpectrumState, SettingsState, ScreenKind, RowData, RowKind, PickData, KnobData, WheelData, MediaSource, MediaText, Press, DabState, StationData, SourceData, OverlayState, MaskData, ViewArea, TouchCalibrationState, Keyboard, KeyboardMode, KeyKind, KeyData, KeyRow, InteractionState, InteractionChoice, GxTheme, Gx470State, Gx470MapState, MapSearchItem, MapSavedPlaceItem, MapStepItem, MapAltRouteItem, MapWaypointItem, MapLaneItem, Gx470YtmState, YtmPlaylistItem, YtmTrackItem, Gx470CommsState, CommsThreadItem, CommsMessageItem, CommsContactItem, CommsCallRecordItem }
 
 export component AppWindow inherits Window {
     in-out property <Page> page: Page.media;
@@ -81,15 +83,23 @@ export component AppWindow inherits Window {
     callback seek(float);
     callback spectrum-changed(bool);
 
-    property <bool> full-projection: !Gx470State.show-home && !Gx470State.show-map && root.page == Page.projection && root.phone == PhoneState.streaming;
-    property <bool> showing-home: Gx470State.show-home && root.page != Page.interaction && !root.full-projection;
-    property <bool> showing-map: Gx470State.show-map && !Gx470State.show-home && root.page != Page.interaction && !root.full-projection;
-    property <bool> showing-ytm: !root.showing-home && !root.showing-map && root.page == Page.media && !root.local-video && Gx470YtmState.active;
+    property <bool> full-projection: !Gx470State.show-home && !Gx470State.show-map && !Gx470State.show-comms && root.page == Page.projection && root.phone == PhoneState.streaming;
+    property <bool> showing-home: Gx470State.show-home && !Gx470State.show-map && !Gx470State.show-comms && root.page != Page.interaction && !root.full-projection;
+    property <bool> showing-map: Gx470State.show-map && !Gx470State.show-home && !Gx470State.show-comms && root.page != Page.interaction && !root.full-projection;
+    property <bool> showing-comms: Gx470State.show-comms && !Gx470State.show-home && !Gx470State.show-map && root.page != Page.interaction && !root.full-projection;
+    property <bool> showing-ytm: !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.media && !root.local-video && Gx470YtmState.active;
+    property <bool> showing-settings: !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.settings && !root.full-projection;
     property <bool> map-kb-active: root.showing-map && Gx470MapState.search-open && Gx470MapState.keyboard-open && Keyboard.available;
     property <bool> ytm-kb-active: root.showing-ytm && Gx470YtmState.drawer-tab == 2 && Gx470YtmState.keyboard-open && Keyboard.available;
-    property <bool> dock-kb-active: root.map-kb-active || root.ytm-kb-active;
+    property <bool> comms-kb-active: root.showing-comms && (
+        (Gx470CommsState.active-tab == 0 && Gx470CommsState.selected-thread-id != "")
+        || (Gx470CommsState.active-tab == 1 && Gx470CommsState.phone-subtab == 2)
+    ) && Gx470CommsState.keyboard-open && Keyboard.available;
+    property <bool> settings-kb-active: root.showing-settings && Gx470CommsState.settings-expanded && Gx470CommsState.settings-keyboard-open && Keyboard.available;
+    property <bool> dock-kb-active: root.map-kb-active || root.ytm-kb-active || root.comms-kb-active || root.settings-kb-active;
     changed dock-kb-active => {
         if (self.dock-kb-active) {
+            root.dock-dragging = false;
             Keyboard.open(KeyboardMode.text);
         } else {
             Keyboard.close();
@@ -106,10 +116,20 @@ export component AppWindow inherits Window {
             Gx470YtmState.keyboard-open = false;
         }
     }
+    changed showing-comms => {
+        if (!self.showing-comms) {
+            Gx470CommsState.keyboard-open = false;
+        }
+    }
+    changed showing-settings => {
+        if (!self.showing-settings) {
+            Gx470CommsState.settings-keyboard-open = false;
+        }
+    }
     property <bool> show-top-bar: !root.full-projection
         && root.page != Page.interaction
-        && !(root.page == Page.media && root.local-video && !root.showing-home && !root.showing-map);
-    property <bool> floating-top-bar: root.showing-map || (!root.showing-home && root.page == Page.camera);
+        && !(root.page == Page.media && root.local-video && !root.showing-home && !root.showing-map && !root.showing-comms);
+    property <bool> floating-top-bar: root.showing-map || (!root.showing-home && !root.showing-comms && root.page == Page.camera);
     property <length> header-height: (root.show-top-bar && !root.floating-top-bar) ? 42px : 0px;
 
     public function wake-nav() {}
@@ -139,10 +159,29 @@ export component AppWindow inherits Window {
     background: transparent;
 
     in property <bool> keep-safe-area: true;
-    property <length> gx470-dock-height: root.dock-kb-active
-        ? max(240px, climate-dock.desired-keyboard-height)
-        : (Gx470State.dock-open ? 190px : 74px);
-    animate gx470-dock-height { duration: 280ms; easing: cubic-bezier(0.32, 0.72, 0, 1); }
+    property <length> dock-collapsed-height: 86px;
+    property <length> dock-open-height: 194px;
+    property <bool> dock-dragging: false;
+    property <length> dock-drag-height: 194px;
+    property <length> gx470-dock-height: root.dock-collapsed-height;
+    states [
+        keyboard when root.dock-kb-active: {
+            gx470-dock-height: max(240px, climate-dock.desired-keyboard-height);
+            in { animate gx470-dock-height { duration: 260ms; easing: cubic-bezier(0.32, 0.72, 0, 1); } }
+        }
+        dragging when root.dock-dragging: {
+            gx470-dock-height: root.dock-drag-height;
+            in { animate gx470-dock-height { duration: 0ms; } }
+        }
+        open when Gx470State.dock-open: {
+            gx470-dock-height: root.dock-open-height;
+            in { animate gx470-dock-height { duration: 300ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+        }
+        collapsed when !Gx470State.dock-open: {
+            gx470-dock-height: root.dock-collapsed-height;
+            in { animate gx470-dock-height { duration: 280ms; easing: cubic-bezier(0.22, 1, 0.36, 1); } }
+        }
+    ]
 
     property <length> inset-left: root.keep-safe-area ? self.safe-area-insets.left : 0px;
     property <length> inset-top: root.keep-safe-area ? self.safe-area-insets.top : 0px;
@@ -190,11 +229,25 @@ export component AppWindow inherits Window {
             open-page(p) => {
                 Gx470State.show-home = false;
                 Gx470State.show-map = false;
+                Gx470State.show-comms = false;
                 root.page = p;
                 root.page-chosen(p);
             }
+            open-comms(tab) => {
+                Gx470MapState.keyboard-open = false;
+                Gx470YtmState.keyboard-open = false;
+                Gx470CommsState.keyboard-open = false;
+                Keyboard.close();
+                Gx470CommsState.active-tab = tab;
+                Gx470State.show-home = false;
+                Gx470State.show-map = false;
+                Gx470State.show-comms = true;
+                root.page = Page.media;
+                root.page-chosen(Page.media);
+            }
             open-settings-path(path) => {
                 Gx470State.show-map = false;
+                Gx470State.show-comms = false;
                 Gx470State.open-settings-path(path);
             }
             play-pause => { root.play-pause(); }
@@ -202,7 +255,12 @@ export component AppWindow inherits Window {
             next => { root.next(); }
         }
 
-        if !root.showing-home && !root.showing-map && root.page == Page.projection: Gx470ProjectionView {
+        if root.showing-comms: Gx470CommsView {
+            width: parent.width;
+            height: parent.height;
+        }
+
+        if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.projection: Gx470ProjectionView {
             width: parent.width;
             height: parent.height;
             streaming: root.phone == PhoneState.streaming;
@@ -235,7 +293,7 @@ export component AppWindow inherits Window {
             open-devices => { Gx470State.open-settings-path("devices"); }
         }
 
-        if !root.showing-home && !root.showing-map && root.page == Page.media && root.local-video: Rectangle {
+        if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.media && root.local-video: Rectangle {
             width: parent.width;
             height: parent.height;
             if root.held: VideoHeld {}
@@ -256,7 +314,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        if !root.showing-home && !root.showing-map && root.page == Page.media && !root.local-video: Gx470MediaView {
+        if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.media && !root.local-video: Gx470MediaView {
             width: parent.width;
             height: parent.height;
             track-title: root.track-title;
@@ -278,7 +336,7 @@ export component AppWindow inherits Window {
             spectrum-changed(on) => { root.spectrum-changed(on); }
         }
 
-        if !root.showing-home && !root.showing-map && root.page == Page.settings: Gx470SettingsView {
+        if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.settings: Gx470SettingsView {
             width: parent.width;
             height: parent.height;
         }
@@ -288,7 +346,7 @@ export component AppWindow inherits Window {
             height: parent.height;
         }
 
-        if !root.showing-home && !root.showing-map && root.page == Page.camera: Gx470CameraView {
+        if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.camera: Gx470CameraView {
             width: parent.width;
             height: parent.height;
             camera-found: root.camera-found;
@@ -296,6 +354,7 @@ export component AppWindow inherits Window {
             close => {
                 Gx470State.show-home = true;
                 Gx470State.show-map = false;
+                Gx470State.show-comms = false;
                 root.page = Page.media;
                 root.page-chosen(Page.media);
             }
@@ -319,6 +378,7 @@ export component AppWindow inherits Window {
             Keyboard.close();
             Gx470State.show-home = false;
             Gx470State.show-map = false;
+            Gx470State.show-comms = false;
             if root.track-title == "" || Gx470YtmState.active {
                 Gx470YtmState.set-active(true);
             }
@@ -493,8 +553,10 @@ export component AppWindow inherits Window {
                     nav-pill-ta := TouchArea {
                         clicked => {
                             Gx470YtmState.keyboard-open = false;
+                            Gx470CommsState.keyboard-open = false;
                             Keyboard.close();
                             Gx470State.show-home = false;
+                            Gx470State.show-comms = false;
                             Gx470State.show-map = true;
                             root.page = Page.media;
                             root.page-chosen(Page.media);
@@ -503,8 +565,137 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Screen-Specific Right Additions: Minimized Active Call Pill (all screens)
+            if Gx470CommsState.call-phase > 0 && Gx470CommsState.call-minimized: call-pill := Rectangle {
+                width: min(140px, call-pill-row.preferred-width);
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: call-pill-ta.pressed ? GxTheme.surface-pressed : GxTheme.ok-soft;
+                border-width: 1px;
+                border-color: GxTheme.ok-border;
+                clip: true;
+
+                call-pill-row := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 9px;
+                    spacing: 5px;
+
+                    Image {
+                        width: 13px;
+                        height: 13px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../../livi-ui/ui/icons/CallOutlined.svg");
+                        colorize: GxTheme.accent-ok;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: Gx470CommsState.call-name;
+                        color: GxTheme.text-primary;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: Gx470CommsState.call-phase == 3
+                            ? Gx470CommsState.call-duration-text
+                            : (Gx470CommsState.call-phase == 1 ? "Ring" : "Dial");
+                        color: GxTheme.accent-ok;
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                call-pill-ta := TouchArea {
+                    clicked => { Gx470CommsState.set-call-minimized(false); }
+                }
+            }
+
+            // Screen-Specific Right Additions: Comms [Messages | Phone] toggle
+            if root.showing-comms: Rectangle {
+                width: 82px;
+                height: 28px;
+                y: 7px;
+                border-radius: 14px;
+                background: top-bar.pill-bg;
+                border-width: 1px;
+                border-color: top-bar.pill-border;
+
+                HorizontalLayout {
+                    padding: 2.5px;
+                    spacing: 3px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 11px;
+                        background: top-msgs-ta.pressed
+                            ? GxTheme.surface-pressed
+                            : (Gx470CommsState.active-tab == 0 ? GxTheme.chip-active-bg : transparent);
+                        border-width: Gx470CommsState.active-tab == 0 ? 1px : 0px;
+                        border-color: GxTheme.chip-active-border;
+
+                        Path {
+                            width: 15px;
+                            height: 15px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H5.17L4 17.17V4h16v12z";
+                            fill: Gx470CommsState.active-tab == 0 ? GxTheme.accent-cool-fg : GxTheme.text-secondary;
+                        }
+
+                        if Gx470CommsState.unread-total > 0: Rectangle {
+                            width: 5px;
+                            height: 5px;
+                            x: parent.width - 9px;
+                            y: 4px;
+                            border-radius: 2.5px;
+                            background: GxTheme.accent-cool;
+                        }
+
+                        top-msgs-ta := TouchArea {
+                            clicked => {
+                                Gx470CommsState.keyboard-open = false;
+                                Keyboard.close();
+                                Gx470CommsState.active-tab = 0;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 11px;
+                        background: top-calls-ta.pressed
+                            ? GxTheme.surface-pressed
+                            : (Gx470CommsState.active-tab == 1 ? GxTheme.chip-active-bg : transparent);
+                        border-width: Gx470CommsState.active-tab == 1 ? 1px : 0px;
+                        border-color: GxTheme.chip-active-border;
+
+                        Image {
+                            width: 15px;
+                            height: 15px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../../livi-ui/ui/icons/CallOutlined.svg");
+                            colorize: Gx470CommsState.active-tab == 1 ? GxTheme.accent-ok : GxTheme.text-secondary;
+                        }
+
+                        top-calls-ta := TouchArea {
+                            clicked => {
+                                Gx470CommsState.keyboard-open = false;
+                                Keyboard.close();
+                                Gx470CommsState.active-tab = 1;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Screen-Specific Right Additions: Media [YT Music | Phone] toggle
-            if !root.showing-home && !root.showing-map && root.page == Page.media && !root.local-video: Rectangle {
+            if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.media && !root.local-video: Rectangle {
                 width: 82px;
                 height: 28px;
                 y: 7px;
@@ -594,7 +785,7 @@ export component AppWindow inherits Window {
             }
 
             // Screen-Specific Right Additions: Camera REVERSE + Guides
-            if !root.showing-home && !root.showing-map && root.page == Page.camera && Gx470State.reverse-gear: Rectangle {
+            if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.camera && Gx470State.reverse-gear: Rectangle {
                 width: 62px;
                 height: 28px;
                 y: 7px;
@@ -614,7 +805,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if !root.showing-home && !root.showing-map && root.page == Page.camera: Rectangle {
+            if !root.showing-home && !root.showing-map && !root.showing-comms && root.page == Page.camera: Rectangle {
                 width: 64px;
                 height: 28px;
                 y: 7px;
@@ -679,6 +870,20 @@ export component AppWindow inherits Window {
         x: root.area-left + root.area-width - self.width - 16px;
         y: root.area-top + 16px;
     }
+
+    // Floating Communications Overlays (visible above all screens including Map)
+    if !root.full-projection && root.page != Page.interaction && Gx470CommsState.call-phase > 0 && !Gx470CommsState.call-minimized: Gx470CallOverlay {
+        x: root.content-left + 14px;
+        y: root.inset-top + 48px;
+        width: max(1px, root.content-width - 28px);
+    }
+
+    if !root.full-projection && root.page != Page.interaction && Gx470CommsState.toast-visible && (Gx470CommsState.call-phase == 0 || Gx470CommsState.call-minimized): Gx470MessageToast {
+        x: root.content-left + 14px;
+        y: root.inset-top + 48px;
+        width: max(1px, root.content-width - 28px);
+    }
+
     if TouchCalibrationState.active: TouchCalibration {
         width: root.width;
         height: root.height;
@@ -693,15 +898,42 @@ export component AppWindow inherits Window {
         phone: root.phone;
         transparent-backdrop: root.showing-map;
         keyboard-mode: root.dock-kb-active;
+        sheet-dragging: root.dock-dragging;
+        collapsed-height: root.dock-collapsed-height;
+        open-height: root.dock-open-height;
+        sheet-drag-start(h) => {
+            root.dock-drag-height = h;
+            root.dock-dragging = true;
+        }
+        sheet-drag-move(h) => {
+            root.dock-drag-height = h;
+        }
+        sheet-drag-end(open) => {
+            if (Gx470State.dock-open != open) {
+                Gx470State.dock-open = open;
+                root.dock-dragging = false;
+                Gx470State.dock-toggled(open);
+            } else {
+                root.dock-dragging = false;
+            }
+        }
         keyboard-has-query: root.map-kb-active
             ? (Gx470MapState.search-query != "")
-            : (Gx470YtmState.search-query != "");
+            : (root.comms-kb-active
+                ? ((Gx470CommsState.active-tab == 0 && Gx470CommsState.selected-thread-id != "")
+                    ? (Gx470CommsState.compose-text != "")
+                    : (Gx470CommsState.contact-query != ""))
+                : (root.settings-kb-active
+                    ? (Gx470CommsState.gmessages-url != "")
+                    : (Gx470YtmState.search-query != "")));
         viewport-height: root.height - root.inset-top - root.inset-bottom;
         keyboard-type-char(ch) => {
             if (root.map-kb-active) {
                 Gx470MapState.type-char(ch);
             } else if (root.ytm-kb-active) {
                 Gx470YtmState.type-char(ch);
+            } else if (root.comms-kb-active || root.settings-kb-active) {
+                Gx470CommsState.type-char(ch);
             }
         }
         keyboard-clear => {
@@ -711,6 +943,15 @@ export component AppWindow inherits Window {
             } else if (root.ytm-kb-active) {
                 Gx470YtmState.search-query = "";
                 Gx470YtmState.clear-search();
+            } else if (root.comms-kb-active) {
+                if (Gx470CommsState.active-tab == 0 && Gx470CommsState.selected-thread-id != "") {
+                    Gx470CommsState.compose-text = "";
+                } else {
+                    Gx470CommsState.contact-query = "";
+                    Gx470CommsState.filter-contacts("");
+                }
+            } else if (root.settings-kb-active) {
+                Gx470CommsState.gmessages-url = "";
             }
         }
         keyboard-dismiss => {
@@ -720,30 +961,42 @@ export component AppWindow inherits Window {
             if (root.ytm-kb-active) {
                 Gx470YtmState.keyboard-open = false;
             }
+            if (root.comms-kb-active) {
+                Gx470CommsState.keyboard-open = false;
+            }
+            if (root.settings-kb-active) {
+                Gx470CommsState.settings-keyboard-open = false;
+            }
         }
         select-page(p) => {
             Gx470MapState.keyboard-open = false;
+            Gx470CommsState.keyboard-open = false;
             if (p != Page.media) {
                 Gx470YtmState.keyboard-open = false;
                 Keyboard.close();
             }
             Gx470State.show-home = false;
             Gx470State.show-map = false;
+            Gx470State.show-comms = false;
             root.page = p;
             root.page-chosen(p);
         }
         select-home => {
             Gx470MapState.keyboard-open = false;
             Gx470YtmState.keyboard-open = false;
+            Gx470CommsState.keyboard-open = false;
             Keyboard.close();
             Gx470State.show-home = true;
             Gx470State.show-map = false;
+            Gx470State.show-comms = false;
             root.page = Page.media;
             root.page-chosen(Page.media);
         }
         select-map => {
             Gx470YtmState.keyboard-open = false;
+            Gx470CommsState.keyboard-open = false;
             Gx470State.show-home = false;
+            Gx470State.show-comms = false;
             Gx470State.show-map = true;
             root.page = Page.media;
             root.page-chosen(Page.media);

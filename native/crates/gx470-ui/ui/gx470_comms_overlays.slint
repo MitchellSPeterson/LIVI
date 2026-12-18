@@ -1,0 +1,699 @@
+// SPDX-FileCopyrightText: 2025-2026 Lasse Heitgres & Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { GxTheme } from "theme.slint";
+import { Gx470CommsState } from "gx470_comms.slint";
+
+component CallControlTile inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 48px;
+    border-radius: 13px;
+    background: ta.pressed
+        ? GxTheme.surface-pressed
+        : (root.active ? GxTheme.cool-soft : GxTheme.surface-elevated);
+    border-width: 1px;
+    border-color: root.active ? GxTheme.cool-border : GxTheme.hairline;
+    animate background, border-color { duration: 120ms; }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+
+        Image {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: root.active ? GxTheme.accent-cool-fg : GxTheme.text-primary;
+        }
+        Text {
+            text: root.label;
+            color: root.active ? GxTheme.accent-cool-fg : GxTheme.text-primary;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component DtmfMiniKey inherits Rectangle {
+    in property <string> digit;
+    callback tapped(string);
+
+    height: 40px;
+    border-radius: 11px;
+    background: ta.pressed ? GxTheme.surface-pressed : GxTheme.surface-elevated;
+    border-width: 1px;
+    border-color: GxTheme.hairline;
+
+    Text {
+        text: root.digit;
+        color: GxTheme.text-primary;
+        font-size: 16px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea { clicked => { root.tapped(root.digit); } }
+}
+
+export component Gx470CallOverlay inherits Rectangle {
+    in property <bool> shown: Gx470CommsState.call-phase > 0 && !Gx470CommsState.call-minimized;
+
+    visible: root.shown;
+    height: card-col.preferred-height;
+    border-radius: 22px;
+    background: GxTheme.floating-bg;
+    border-width: 1px;
+    border-color: Gx470CommsState.call-phase == 1 ? GxTheme.ok-border : GxTheme.hairline-strong;
+    clip: true;
+    drop-shadow-blur: 28px;
+    drop-shadow-offset-y: 10px;
+    drop-shadow-color: GxTheme.shadow-color;
+
+    TouchArea {}
+
+    // Specular top highlight
+    Rectangle {
+        x: 18px;
+        y: 0px;
+        width: parent.width - 36px;
+        height: 1px;
+        background: GxTheme.specular;
+    }
+
+    card-col := VerticalLayout {
+        width: parent.width;
+        padding: 16px;
+        spacing: 12px;
+
+        // RINGING STATE (INCOMING)
+        if Gx470CommsState.call-phase == 1: VerticalLayout {
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 14px;
+
+                // Pulsing ring around caller avatar
+                Rectangle {
+                    width: 62px;
+                    height: 62px;
+
+                    Rectangle {
+                        width: 62px;
+                        height: 62px;
+                        border-radius: 31px;
+                        border-width: 2px;
+                        border-color: GxTheme.accent-ok;
+                        opacity: 0.45 + 0.55 * sin(animation-tick() / 1100ms * 360deg);
+                    }
+
+                    Rectangle {
+                        width: 50px;
+                        height: 50px;
+                        x: 6px;
+                        y: 6px;
+                        border-radius: 25px;
+                        background: Gx470CommsState.avatar-bg(Gx470CommsState.call-hue);
+                        border-width: 1px;
+                        border-color: Gx470CommsState.avatar-border(Gx470CommsState.call-hue);
+
+                        Text {
+                            text: Gx470CommsState.call-initials != "" ? Gx470CommsState.call-initials : "?";
+                            color: Gx470CommsState.avatar-fg(Gx470CommsState.call-hue);
+                            font-size: 17px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: "INCOMING CALL";
+                        color: GxTheme.accent-ok;
+                        font-size: 9.5px;
+                        font-weight: 700;
+                        letter-spacing: 1.1px;
+                    }
+                    Text {
+                        text: Gx470CommsState.call-name;
+                        color: GxTheme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: Gx470CommsState.call-number
+                            + (Gx470CommsState.call-label != "" ? (" · " + Gx470CommsState.call-label) : "");
+                        color: GxTheme.text-secondary;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // Primary Accept / Decline buttons
+            HorizontalLayout {
+                height: 50px;
+                spacing: 10px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 50px;
+                    border-radius: 15px;
+                    background: dec-ta.pressed ? GxTheme.surface-pressed : GxTheme.accent-rec;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 7px;
+                        Path {
+                            width: 18px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.1-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z";
+                            fill: #ffffff;
+                        }
+                        Text {
+                            text: "Decline";
+                            color: #ffffff;
+                            font-size: 14px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    dec-ta := TouchArea { clicked => { Gx470CommsState.end-call(); } }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 50px;
+                    border-radius: 15px;
+                    background: acc-ta.pressed ? GxTheme.surface-pressed : GxTheme.accent-ok;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 7px;
+                        Image {
+                            width: 18px;
+                            height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../../livi-ui/ui/icons/CallOutlined.svg");
+                            colorize: #ffffff;
+                        }
+                        Text {
+                            text: "Accept";
+                            color: #ffffff;
+                            font-size: 14px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    acc-ta := TouchArea { clicked => { Gx470CommsState.answer-call(); } }
+                }
+            }
+
+            // Secondary Decline & Text pill
+            Rectangle {
+                height: 36px;
+                border-radius: 12px;
+                background: dtxt-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                border-width: 1px;
+                border-color: GxTheme.hairline-strong;
+
+                Text {
+                    text: "Decline & Text: \"Driving, call you soon\"";
+                    color: GxTheme.text-secondary;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                dtxt-ta := TouchArea {
+                    clicked => {
+                        Gx470CommsState.decline-with-text("Driving right now, I'll call you soon.");
+                    }
+                }
+            }
+        }
+
+        // DIALING / ACTIVE / HELD STATE
+        if Gx470CommsState.call-phase >= 2: VerticalLayout {
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 12px;
+
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 24px;
+                    background: Gx470CommsState.avatar-bg(Gx470CommsState.call-hue);
+                    border-width: 1px;
+                    border-color: Gx470CommsState.avatar-border(Gx470CommsState.call-hue);
+
+                    Text {
+                        text: Gx470CommsState.call-initials != "" ? Gx470CommsState.call-initials : "?";
+                        color: Gx470CommsState.avatar-fg(Gx470CommsState.call-hue);
+                        font-size: 15px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: Gx470CommsState.call-name;
+                        color: GxTheme.text-primary;
+                        font-size: 16.5px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            y: 4px;
+                            border-radius: 3.5px;
+                            background: Gx470CommsState.call-phase == 3 ? GxTheme.accent-ok : GxTheme.accent-warm;
+                        }
+                        Text {
+                            text: Gx470CommsState.call-phase == 2
+                                ? "Dialing via Bluetooth HFP…"
+                                : (Gx470CommsState.call-status-text != ""
+                                    ? Gx470CommsState.call-status-text
+                                    : Gx470CommsState.call-duration-text);
+                            color: Gx470CommsState.call-phase == 3 ? GxTheme.accent-ok : GxTheme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Minimize button -> collapses to top bar pill
+                Rectangle {
+                    width: min-txt.preferred-width + 20px;
+                    height: 32px;
+                    y: 8px;
+                    border-radius: 11px;
+                    background: min-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                    border-width: 1px;
+                    border-color: GxTheme.hairline-strong;
+
+                    min-txt := Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text: "Minimize";
+                        color: GxTheme.text-secondary;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    min-ta := TouchArea {
+                        clicked => {
+                            Gx470CommsState.call-keypad-open = false;
+                            Gx470CommsState.set-call-minimized(true);
+                        }
+                    }
+                }
+            }
+
+            // 3 Call Action Tiles
+            HorizontalLayout {
+                height: 48px;
+                spacing: 8px;
+
+                CallControlTile {
+                    horizontal-stretch: 1;
+                    label: Gx470CommsState.call-muted ? "Muted" : "Mute";
+                    icon: Gx470CommsState.call-muted
+                        ? @image-url("../../livi-ui/ui/icons/VolumeOffOutlined.svg")
+                        : @image-url("../../livi-ui/ui/icons/MicNoneOutlined.svg");
+                    active: Gx470CommsState.call-muted;
+                    clicked => { Gx470CommsState.toggle-call-mute(); }
+                }
+
+                CallControlTile {
+                    horizontal-stretch: 1;
+                    label: "Keypad";
+                    icon: @image-url("../../livi-ui/ui/icons/GridViewOutlined.svg");
+                    active: Gx470CommsState.call-keypad-open;
+                    clicked => { Gx470CommsState.call-keypad-open = !Gx470CommsState.call-keypad-open; }
+                }
+
+                CallControlTile {
+                    horizontal-stretch: 1;
+                    label: Gx470CommsState.call-car-audio ? "Car" : "Phone";
+                    icon: Gx470CommsState.call-car-audio
+                        ? @image-url("../../livi-ui/ui/icons/VolumeUpOutlined.svg")
+                        : @image-url("../../livi-ui/ui/icons/PhoneIphoneOutlined.svg");
+                    active: !Gx470CommsState.call-car-audio;
+                    clicked => { Gx470CommsState.toggle-call-audio-route(); }
+                }
+            }
+
+            // Optional expandable inline DTMF keypad
+            if Gx470CommsState.call-keypad-open: VerticalLayout {
+                spacing: 6px;
+
+                if Gx470CommsState.call-dtmf-digits != "": Text {
+                    text: "DTMF · " + Gx470CommsState.call-dtmf-digits;
+                    color: GxTheme.accent-cool-fg;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "1"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "2"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "3"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "4"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "5"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "6"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "7"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "8"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "9"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "*"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "0"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                    DtmfMiniKey { horizontal-stretch: 1; digit: "#"; tapped(d) => { Gx470CommsState.send-dtmf(d); } }
+                }
+            }
+
+            // Full-width End Call button
+            Rectangle {
+                height: 48px;
+                border-radius: 15px;
+                background: end-ta.pressed ? GxTheme.surface-pressed : GxTheme.accent-rec;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Path {
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.1-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z";
+                        fill: #ffffff;
+                    }
+                    Text {
+                        text: "End Call";
+                        color: #ffffff;
+                        font-size: 14px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                end-ta := TouchArea {
+                    clicked => {
+                        Gx470CommsState.call-keypad-open = false;
+                        Gx470CommsState.end-call();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Gx470MessageToast inherits Rectangle {
+    in property <bool> shown: Gx470CommsState.toast-visible
+        && (Gx470CommsState.call-phase == 0 || Gx470CommsState.call-minimized);
+
+    visible: root.shown;
+    height: toast-col.preferred-height;
+    border-radius: 20px;
+    background: GxTheme.floating-bg;
+    border-width: 1px;
+    border-color: GxTheme.cool-border;
+    clip: true;
+    drop-shadow-blur: 24px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-color: GxTheme.shadow-color;
+
+    TouchArea {}
+
+    Rectangle {
+        x: 16px;
+        y: 0px;
+        width: parent.width - 32px;
+        height: 1px;
+        background: GxTheme.specular;
+    }
+
+    toast-col := VerticalLayout {
+        width: parent.width;
+        padding: 14px;
+        spacing: 10px;
+
+        // Top row: avatar + sender + transport badge + dismiss
+        HorizontalLayout {
+            spacing: 10px;
+
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: Gx470CommsState.avatar-bg(Gx470CommsState.toast-hue);
+                border-width: 1px;
+                border-color: Gx470CommsState.avatar-border(Gx470CommsState.toast-hue);
+
+                Text {
+                    text: Gx470CommsState.toast-initials != "" ? Gx470CommsState.toast-initials : "?";
+                    color: Gx470CommsState.avatar-fg(Gx470CommsState.toast-hue);
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 1px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+
+                    Text {
+                        text: Gx470CommsState.toast-sender;
+                        color: GxTheme.text-primary;
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        width: tbadge.preferred-width + 10px;
+                        height: 16px;
+                        y: 1px;
+                        border-radius: 8px;
+                        background: GxTheme.cool-soft;
+                        border-width: 1px;
+                        border-color: GxTheme.cool-border;
+
+                        tbadge := Text {
+                            x: 5px;
+                            width: parent.width - 10px;
+                            height: parent.height;
+                            text: Gx470CommsState.toast-transport;
+                            color: GxTheme.accent-cool-fg;
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Text {
+                    text: Gx470CommsState.toast-reading ? "Speaking message…" : "New message";
+                    color: Gx470CommsState.toast-reading ? GxTheme.accent-cool-fg : GxTheme.text-muted;
+                    font-size: 10px;
+                    font-weight: 500;
+                }
+            }
+
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                y: 4px;
+                border-radius: 14px;
+                background: x-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                border-width: 1px;
+                border-color: GxTheme.hairline;
+
+                Image {
+                    width: 13px;
+                    height: 13px;
+                    x: 7.5px;
+                    y: 7.5px;
+                    source: @image-url("../../livi-ui/ui/icons/CloseOutlined.svg");
+                    colorize: GxTheme.text-secondary;
+                }
+
+                x-ta := TouchArea { clicked => { Gx470CommsState.dismiss-toast(); } }
+            }
+        }
+
+        // Message body preview
+        Text {
+            text: Gx470CommsState.toast-body;
+            color: GxTheme.text-primary;
+            font-size: 13px;
+            font-weight: 400;
+            wrap: word-wrap;
+        }
+
+        // Primary actions: Read Aloud | Voice Reply | Open
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 36px;
+                border-radius: 12px;
+                background: r-ta.pressed
+                    ? GxTheme.surface-pressed
+                    : (Gx470CommsState.toast-reading ? GxTheme.cool-soft : GxTheme.surface-elevated);
+                border-width: 1px;
+                border-color: Gx470CommsState.toast-reading ? GxTheme.cool-border : GxTheme.hairline-strong;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 5px;
+                    Image {
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../../livi-ui/ui/icons/VolumeUpOutlined.svg");
+                        colorize: GxTheme.accent-cool-fg;
+                    }
+                    Text {
+                        text: Gx470CommsState.toast-reading ? "Reading…" : "Read Aloud";
+                        color: GxTheme.text-primary;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                r-ta := TouchArea { clicked => { Gx470CommsState.read-toast-aloud(); } }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 36px;
+                border-radius: 12px;
+                background: vr-ta.pressed ? GxTheme.surface-pressed : GxTheme.cool-soft;
+                border-width: 1px;
+                border-color: GxTheme.cool-border;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 5px;
+                    Image {
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../../livi-ui/ui/icons/MicNoneOutlined.svg");
+                        colorize: GxTheme.accent-cool-fg;
+                    }
+                    Text {
+                        text: "Voice Reply";
+                        color: GxTheme.accent-cool-fg;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                vr-ta := TouchArea { clicked => { Gx470CommsState.reply-toast-by-voice(); } }
+            }
+
+            Rectangle {
+                width: 72px;
+                height: 36px;
+                border-radius: 12px;
+                background: open-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                border-width: 1px;
+                border-color: GxTheme.hairline-strong;
+
+                Text {
+                    text: "Open";
+                    color: GxTheme.text-primary;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                open-ta := TouchArea { clicked => { Gx470CommsState.open-toast-thread(); } }
+            }
+        }
+
+        // Quick-reply chips
+        HorizontalLayout {
+            height: 28px;
+            spacing: 6px;
+
+            for chip in ["On my way", "Driving", "Call you soon"]: Rectangle {
+                horizontal-stretch: 1;
+                height: 28px;
+                border-radius: 14px;
+                background: q-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                border-width: 1px;
+                border-color: GxTheme.hairline;
+
+                Text {
+                    text: chip;
+                    color: GxTheme.text-secondary;
+                    font-size: 10.5px;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                q-ta := TouchArea { clicked => { Gx470CommsState.quick-reply-toast(chip); } }
+            }
+        }
+    }
+}

@@ -100,8 +100,56 @@ thread_local! {
     static LAST_MAIN_MASK: Cell<Option<livi_ui_model::mask::Mask>> = const { Cell::new(None) };
 }
 
-pub(crate) const DOCK_OPEN_LOGICAL: f32 = 190.0;
-pub(crate) const DOCK_COLLAPSED_LOGICAL: f32 = 74.0;
+static SCALE_BOOST_OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+
+pub(crate) const DEFAULT_GX470_UI_SCALE_BOOST: f32 = 1.25;
+const BOOST_TRIGGER_LOGICAL_WIDTH: f32 = 640.0;
+const BOOST_MIN_LOGICAL_WIDTH: f32 = 540.0;
+pub(crate) const DOCK_OPEN_LOGICAL: f32 = 194.0;
+pub(crate) const DOCK_COLLAPSED_LOGICAL: f32 = 86.0;
+
+fn scale_boost_override() -> Option<f32> {
+    *SCALE_BOOST_OVERRIDE.get_or_init(|| {
+        std::env::var("GX470_UI_SCALE_BOOST")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v > 0.0)
+    })
+}
+
+/// Computes the effective Slint window scale factor, applying a default +25% UI boost
+/// on large unit-scaled physical displays (such as the Pi 5 1080x1920 panel) while
+/// leaving HiDPI, preview mode, and small initial windows untouched.
+pub(crate) fn effective_ui_scale(
+    base: f32,
+    zoom: f32,
+    physical: (u32, u32),
+    screen_mm: Option<(u32, u32)>,
+    preview: bool,
+    boost_override: Option<f32>,
+) -> f32 {
+    let base_is_unit = (base - 1.0).abs() < 0.01;
+    let dpi_base = if base_is_unit {
+        dpi_scale((physical.0 as f32, physical.1 as f32), screen_mm)
+    } else {
+        base
+    };
+    let raw = ui_scale(dpi_base, zoom, physical.1 as f32);
+    let boost = match boost_override {
+        Some(explicit) => explicit.clamp(0.5, 3.0),
+        None if !preview && base_is_unit && physical.0 > 0 => {
+            let unboosted_logical_w = physical.0 as f32 / raw.max(f32::EPSILON);
+            if unboosted_logical_w > BOOST_TRIGGER_LOGICAL_WIDTH {
+                let max_boost = (unboosted_logical_w / BOOST_MIN_LOGICAL_WIDTH).max(1.0);
+                DEFAULT_GX470_UI_SCALE_BOOST.min(max_boost)
+            } else {
+                1.0
+            }
+        }
+        None => 1.0,
+    };
+    whole_scale(raw * boost, physical)
+}
 
 pub(crate) fn dock_view_area_bottom(
     win_logical: (f32, f32),
@@ -225,28 +273,29 @@ fn apply_zoom(ui: &AppWindow) {
     let Some(base) = BASE_SCALE.get() else { return };
     let window = ui.window();
     let physical = window.size();
-    let base = if (base - 1.0).abs() < 0.01 {
-        dpi_scale(
-            (physical.width as f32, physical.height as f32),
-            SCREEN_MM.get(),
-        )
-    } else {
-        base
-    };
-    let scale = whole_scale(
-        ui_scale(base, ZOOM.get(), physical.height as f32),
+    let scale = effective_ui_scale(
+        base,
+        ZOOM.get(),
         (physical.width, physical.height),
+        SCREEN_MM.get(),
+        PREVIEW_MODE.get(),
+        scale_boost_override(),
     );
     if (window.scale_factor() - scale).abs() < 0.001 {
+        sync_dock_view_area(ui);
         return;
     }
+    let logical = physical.to_logical(scale);
+    eprintln!(
+        "[gx470-ui] scale={scale:.3} physical={}x{} logical={:.0}x{:.0}",
+        physical.width, physical.height, logical.width, logical.height
+    );
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: scale,
     });
-    window.dispatch_event(WindowEvent::Resized {
-        size: physical.to_logical(scale),
-    });
+    window.dispatch_event(WindowEvent::Resized { size: logical });
     sync_dock_view_area(ui);
+    apply_main_mask(ui, LAST_MAIN_MASK.get());
 }
 
 fn rendering_set_up(ui: &AppWindow) {
@@ -500,6 +549,7 @@ fn open_path(ui: &AppWindow, path: &str) {
         None if ui.get_phone() == PhoneState::None => {
             ui.global::<Gx470State>().set_show_home(true);
             ui.global::<Gx470State>().set_show_map(false);
+            ui.global::<Gx470State>().set_show_comms(false);
             choose(ui, Page::Media);
             return;
         }
@@ -507,12 +557,21 @@ fn open_path(ui: &AppWindow, path: &str) {
         Some("map") => {
             ui.global::<Gx470State>().set_show_home(false);
             ui.global::<Gx470State>().set_show_map(true);
+            ui.global::<Gx470State>().set_show_comms(false);
+            choose(ui, Page::Media);
+            return;
+        }
+        Some("comms") => {
+            ui.global::<Gx470State>().set_show_home(false);
+            ui.global::<Gx470State>().set_show_map(false);
+            ui.global::<Gx470State>().set_show_comms(true);
             choose(ui, Page::Media);
             return;
         }
         Some("telemetry") => {
             ui.global::<Gx470State>().set_show_home(true);
             ui.global::<Gx470State>().set_show_map(false);
+            ui.global::<Gx470State>().set_show_comms(false);
             choose(ui, Page::Media);
             return;
         }
@@ -526,6 +585,7 @@ fn open_path(ui: &AppWindow, path: &str) {
     };
     ui.global::<Gx470State>().set_show_home(false);
     ui.global::<Gx470State>().set_show_map(false);
+    ui.global::<Gx470State>().set_show_comms(false);
     if page == Page::Media {
         media_ui::open_path(ui, &format!("/{}", parts.join("/")));
     }
@@ -720,6 +780,7 @@ fn wire(ui: &AppWindow, client: &Client) {
             if let Some(ui) = weak.upgrade() {
                 ui.global::<Gx470State>().set_show_home(false);
                 ui.global::<Gx470State>().set_show_map(false);
+                ui.global::<Gx470State>().set_show_comms(false);
                 choose(&ui, Page::Settings);
                 settings_ui::open_path(&ui, &c, &path);
             }
@@ -956,10 +1017,17 @@ pub fn run(
         if page == "home" {
             ui.global::<Gx470State>().set_show_home(true);
             ui.global::<Gx470State>().set_show_map(false);
+            ui.global::<Gx470State>().set_show_comms(false);
             choose(&ui, Page::Media);
         } else if page == "map" {
             ui.global::<Gx470State>().set_show_home(false);
             ui.global::<Gx470State>().set_show_map(true);
+            ui.global::<Gx470State>().set_show_comms(false);
+            choose(&ui, Page::Media);
+        } else if page == "comms" {
+            ui.global::<Gx470State>().set_show_home(false);
+            ui.global::<Gx470State>().set_show_map(false);
+            ui.global::<Gx470State>().set_show_comms(true);
             choose(&ui, Page::Media);
         } else {
             if page == "ytm" {
@@ -977,6 +1045,7 @@ pub fn run(
             };
             ui.global::<Gx470State>().set_show_home(false);
             ui.global::<Gx470State>().set_show_map(false);
+            ui.global::<Gx470State>().set_show_comms(false);
             choose(&ui, page);
             if page == Page::Settings {
                 settings_ui::open_path(
@@ -1003,19 +1072,58 @@ mod tests {
     fn computes_dock_view_area_bottom_for_portrait_and_landscape() {
         assert_eq!(
             dock_view_area_bottom((540.0, 960.0), (1080, 1920), DOCK_OPEN_LOGICAL),
-            380
+            388
         );
         assert_eq!(
             dock_view_area_bottom((540.0, 960.0), (1080, 1920), DOCK_COLLAPSED_LOGICAL),
-            148
+            172
         );
         assert_eq!(
             dock_view_area_bottom((450.0, 800.0), (1080, 1920), DOCK_OPEN_LOGICAL),
-            456
+            466
         );
         assert_eq!(
             dock_view_area_bottom((540.0, 960.0), (1280, 720), DOCK_OPEN_LOGICAL),
             0
         );
+    }
+
+    #[test]
+    fn effective_ui_scale_boosts_pi_portrait_by_25_percent_without_affecting_hidpi_or_preview() {
+        // Pi 5 portrait 1080x1920 with 480x260mm panel -> exact 1.25 scale (864x1536 logical)
+        let s = effective_ui_scale(1.0, 1.0, (1080, 1920), Some((480, 260)), false, None);
+        assert!((s - 1.25).abs() < 0.001, "expected 1.25, got {s}");
+
+        // Settings UI Zoom 120% stacks to 1.50; 160% and 200% clamp so logical width stays >= 540px
+        let s120 = effective_ui_scale(1.0, 1.2, (1080, 1920), Some((480, 260)), false, None);
+        assert!((s120 - 1.5).abs() < 0.001, "expected 1.5, got {s120}");
+
+        let s160 = effective_ui_scale(1.0, 1.6, (1080, 1920), Some((480, 260)), false, None);
+        assert!((s160 - 2.0).abs() < 0.001, "expected 2.0, got {s160}");
+
+        let s200 = effective_ui_scale(1.0, 2.0, (1080, 1920), Some((480, 260)), false, None);
+        assert!((s200 - 2.0).abs() < 0.001, "expected 2.0, got {s200}");
+
+        // Explicit env override disables boost when set to 1.0
+        let s_off = effective_ui_scale(
+            1.0,
+            1.0,
+            (1080, 1920),
+            Some((480, 260)),
+            false,
+            Some(1.0),
+        );
+        assert!((s_off - 1.0).abs() < 0.001, "expected 1.0, got {s_off}");
+
+        // Preview mode and macOS Retina (base = 2.0) stay unboosted
+        let s_prev = effective_ui_scale(1.0, 1.0, (1080, 1920), Some((480, 260)), true, None);
+        assert!((s_prev - 1.0).abs() < 0.001, "expected 1.0, got {s_prev}");
+
+        let s_retina = effective_ui_scale(2.0, 1.0, (1080, 1920), Some((480, 260)), false, None);
+        assert!((s_retina - 2.0).abs() < 0.001, "expected 2.0, got {s_retina}");
+
+        // Initial un-maximized 540x960 startup window waits until compositor configures 1080x1920
+        let s_init = effective_ui_scale(1.0, 1.0, (540, 960), Some((480, 260)), false, None);
+        assert!((s_init - 1.0).abs() < 0.001, "expected 1.0, got {s_init}");
     }
 }

@@ -19,21 +19,23 @@ use crate::{AppWindow, Gx470State, GxTheme, Page, runtime_ui};
 /// Tracks the screen active before Reverse gear was engaged so it can be restored cleanly.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct ReverseTracker {
-    saved: Option<(bool, bool, Page)>,
+    saved: Option<(bool, bool, bool, Page)>,
 }
 
 impl ReverseTracker {
-    pub fn enter_reverse(&mut self, current: (bool, bool, Page)) -> (bool, bool, Page) {
-        if self.saved.is_none() && (current.2 != Page::Camera || current.0 || current.1) {
+    pub fn enter_reverse(&mut self, current: (bool, bool, bool, Page)) -> (bool, bool, bool, Page) {
+        if self.saved.is_none()
+            && (current.3 != Page::Camera || current.0 || current.1 || current.2)
+        {
             self.saved = Some(current);
         }
-        (false, false, Page::Camera)
+        (false, false, false, Page::Camera)
     }
 
-    pub fn exit_reverse(&mut self, current_page: Page) -> Option<(bool, bool, Page)> {
+    pub fn exit_reverse(&mut self, current_page: Page) -> Option<(bool, bool, bool, Page)> {
         let prev = self.saved.take();
         if current_page == Page::Camera {
-            Some(prev.unwrap_or((true, false, Page::Media)))
+            Some(prev.unwrap_or((true, false, false, Page::Media)))
         } else {
             None
         }
@@ -133,20 +135,27 @@ pub(crate) fn handle_reverse_gear(ui: &AppWindow, on: bool, fallback_gear: &str)
     g.set_reverse_gear(on);
     if on {
         g.set_gear_label("R".into());
-        let (show_home, show_map, next_page) = PREV_BEFORE_REVERSE.with_borrow_mut(|t| {
-            t.enter_reverse((g.get_show_home(), g.get_show_map(), ui.get_page()))
+        let (show_home, show_map, show_comms, next_page) = PREV_BEFORE_REVERSE.with_borrow_mut(|t| {
+            t.enter_reverse((
+                g.get_show_home(),
+                g.get_show_map(),
+                g.get_show_comms(),
+                ui.get_page(),
+            ))
         });
         g.set_show_home(show_home);
         g.set_show_map(show_map);
+        g.set_show_comms(show_comms);
         if ui.get_page() != next_page {
             crate::choose(ui, next_page);
         }
     } else {
         g.set_gear_label(fallback_gear.into());
         let restore = PREV_BEFORE_REVERSE.with_borrow_mut(|t| t.exit_reverse(ui.get_page()));
-        if let Some((was_home, was_map, prev_page)) = restore {
+        if let Some((was_home, was_map, was_comms, prev_page)) = restore {
             g.set_show_home(was_home);
             g.set_show_map(was_map);
+            g.set_show_comms(was_comms);
             crate::choose(ui, prev_page);
         }
     }
@@ -478,19 +487,27 @@ mod tests {
         let mut tracker = ReverseTracker::default();
 
         // Enter reverse while on Map view
-        let next = tracker.enter_reverse((false, true, Page::Media));
-        assert_eq!(next, (false, false, Page::Camera));
+        let next = tracker.enter_reverse((false, true, false, Page::Media));
+        assert_eq!(next, (false, false, false, Page::Camera));
 
         // Duplicate ReverseGear(true) frames must not clobber saved state
-        let dup = tracker.enter_reverse((false, false, Page::Camera));
-        assert_eq!(dup, (false, false, Page::Camera));
+        let dup = tracker.enter_reverse((false, false, false, Page::Camera));
+        assert_eq!(dup, (false, false, false, Page::Camera));
 
         // Exit reverse while on Camera restores Map view
         let restored = tracker.exit_reverse(Page::Camera);
-        assert_eq!(restored, Some((false, true, Page::Media)));
+        assert_eq!(restored, Some((false, true, false, Page::Media)));
+
+        // Enter reverse while on Comms view and restore back to Comms
+        let next_comms = tracker.enter_reverse((false, false, true, Page::Media));
+        assert_eq!(next_comms, (false, false, false, Page::Camera));
+        assert_eq!(
+            tracker.exit_reverse(Page::Camera),
+            Some((false, false, true, Page::Media))
+        );
 
         // Exiting reverse after user already manually left Camera does not force-switch
-        tracker.enter_reverse((true, false, Page::Media));
+        tracker.enter_reverse((true, false, false, Page::Media));
         assert_eq!(tracker.exit_reverse(Page::Settings), None);
     }
 }

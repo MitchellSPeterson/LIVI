@@ -345,6 +345,60 @@ impl MapCamera {
         self.mode = CameraMode::FreePan;
     }
 
+    /// Simultaneously zooms, rotates, and pans the map around the two-finger midpoint so the
+    /// ground location under `(from_a + from_b) / 2` stays locked under `(to_a + to_b) / 2`.
+    pub fn pinch_rotate_pan(
+        &mut self,
+        from_a: (f32, f32),
+        from_b: (f32, f32),
+        to_a: (f32, f32),
+        to_b: (f32, f32),
+        rotation_delta_deg: Option<f64>,
+        w: f32,
+        h: f32,
+    ) {
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let m0_x = (from_a.0 + from_b.0) * 0.5;
+        let m0_y = ((from_a.1 + from_b.1) * 0.5).clamp(h * 0.22, h);
+        let m1_x = (to_a.0 + to_b.0) * 0.5;
+        let m1_y = ((to_a.1 + to_b.1) * 0.5).clamp(h * 0.22, h);
+
+        let (anchor_wx, anchor_wy) = self.screen_to_world(m0_x, m0_y, w, h);
+
+        let d0 = f64::from((from_b.0 - from_a.0).hypot(from_b.1 - from_a.1));
+        let d1 = f64::from((to_b.0 - to_a.0).hypot(to_b.1 - to_a.1));
+        if d0 >= 18.0 && d1 >= 18.0 {
+            let delta_z = (d1 / d0).log2().clamp(-1.5, 1.5);
+            self.zoom = (self.zoom + delta_z).clamp(MIN_ZOOM, MAX_ZOOM);
+            self.target_zoom = self.zoom;
+            self.manual_zoom_until = Some(Instant::now() + Duration::from_secs(14));
+        }
+
+        if let Some(delta_deg) = rotation_delta_deg {
+            let clamped = delta_deg.clamp(-45.0, 45.0);
+            self.bearing_deg = (self.bearing_deg - clamped).rem_euclid(360.0);
+            self.target_bearing_deg = self.bearing_deg;
+        }
+
+        let (after_wx, after_wy) = self.screen_to_world(m1_x, m1_y, w, h);
+        let mut dwx = anchor_wx - after_wx;
+        if dwx > 0.5 {
+            dwx -= 1.0;
+        } else if dwx < -0.5 {
+            dwx += 1.0;
+        }
+        let dwy = anchor_wy - after_wy;
+        self.center_wx = (self.center_wx + dwx).rem_euclid(1.0);
+        self.center_wy = (self.center_wy + dwy).clamp(0.0, 1.0);
+        self.target_wx = self.center_wx;
+        self.target_wy = self.center_wy;
+        self.vel_x = 0.0;
+        self.vel_y = 0.0;
+        self.mode = CameraMode::FreePan;
+    }
+
     /// Frames multiple Mercator route bounds inside the viewport between `top_pad_frac` and `1.0 - bottom_pad_frac`.
     pub fn fit_routes_bounds(
         &mut self,
@@ -587,7 +641,7 @@ fn sample_tile_nearest(tile: &DecodedTile, u: f32, v: f32) -> [u8; 4] {
 }
 
 #[inline]
-fn sample_tile_bilinear(tile: &DecodedTile, u: f32, v: f32) -> [u8; 4] {
+fn sample_tile_bilinear_rgb(tile: &DecodedTile, u: f32, v: f32) -> [u8; 3] {
     let w = tile.width as f32;
     let h = tile.height as f32;
     let fx = (u.clamp(0.0, 0.9999) * w - 0.5).clamp(0.0, (tile.width - 1) as f32);
@@ -606,26 +660,39 @@ fn sample_tile_bilinear(tile: &DecodedTile, u: f32, v: f32) -> [u8; 4] {
     let ity = 256 - ty;
 
     let stride = tile.width as usize * 4;
-    let i00 = y0 as usize * stride + x0 as usize * 4;
-    let i10 = y0 as usize * stride + x1 as usize * 4;
-    let i01 = y1 as usize * stride + x0 as usize * 4;
-    let i11 = y1 as usize * stride + x1 as usize * 4;
+    let r0 = y0 as usize * stride;
+    let r1 = y1 as usize * stride;
+    let c0 = x0 as usize * 4;
+    let c1 = x1 as usize * 4;
 
     let rgba = &tile.rgba;
+    let p00 = &rgba[r0 + c0..r0 + c0 + 3];
+    let p10 = &rgba[r0 + c1..r0 + c1 + 3];
+    let p01 = &rgba[r1 + c0..r1 + c0 + 3];
+    let p11 = &rgba[r1 + c1..r1 + c1 + 3];
+
     let w00 = itx * ity;
     let w10 = tx * ity;
     let w01 = itx * ty;
     let w11 = tx * ty;
 
-    let blend = |ch: usize| -> u8 {
-        let sum = u32::from(rgba[i00 + ch]) * w00
-            + u32::from(rgba[i10 + ch]) * w10
-            + u32::from(rgba[i01 + ch]) * w01
-            + u32::from(rgba[i11 + ch]) * w11;
-        (sum >> 16) as u8
-    };
-
-    [blend(0), blend(1), blend(2), blend(3)]
+    [
+        ((u32::from(p00[0]) * w00
+            + u32::from(p10[0]) * w10
+            + u32::from(p01[0]) * w01
+            + u32::from(p11[0]) * w11)
+            >> 16) as u8,
+        ((u32::from(p00[1]) * w00
+            + u32::from(p10[1]) * w10
+            + u32::from(p01[1]) * w01
+            + u32::from(p11[1]) * w11)
+            >> 16) as u8,
+        ((u32::from(p00[2]) * w00
+            + u32::from(p10[2]) * w10
+            + u32::from(p01[2]) * w01
+            + u32::from(p11[2]) * w11)
+            >> 16) as u8,
+    ]
 }
 
 #[inline]
@@ -702,6 +769,17 @@ fn row_mip_zoom(tile_z: u8, denom: f64) -> u8 {
     tile_z.saturating_sub(drop).max(3)
 }
 
+#[inline]
+fn tile_span_len(frac: f64, step: f64, rem: usize) -> usize {
+    if step > 1e-12 {
+        (((1.0 - 1e-9 - frac) / step).floor().clamp(0.0, rem as f64) as usize + 1).min(rem)
+    } else if step < -1e-12 {
+        (((frac - 1e-9) / (-step)).floor().clamp(0.0, rem as f64) as usize + 1).min(rem)
+    } else {
+        rem
+    }
+}
+
 /// Renders a full-bleed 2.5D tile + anti-aliased route(s) + Tesla arrow frame into `pixmap`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_map_image(
@@ -732,7 +810,13 @@ pub fn render_map_image(
             }
         }
         MapLayer::Satellite => TileStyle::Satellite,
-        MapLayer::Topo => TileStyle::Topo,
+        MapLayer::Topo => {
+            if dark {
+                TileStyle::TopoDark
+            } else {
+                TileStyle::TopoLight
+            }
+        }
     };
     let uses_mapbox = tiles.uses_mapbox();
     let opt_overlay = if uses_mapbox {
@@ -1020,20 +1104,23 @@ pub fn render_map_image(
         }
     }
 
-    let bg = if dark {
-        [12u8, 16, 24]
-    } else {
-        [226u8, 231, 237]
+    let bg = match (layer, dark) {
+        (MapLayer::Topo, false) => [242u8, 241, 236],
+        (MapLayer::Topo, true) => [26u8, 29, 36],
+        (_, true) => [12u8, 16, 24],
+        (_, false) => [226u8, 231, 237],
     };
-    let grid_line = if dark {
-        [22u8, 29, 42]
-    } else {
-        [208u8, 216, 228]
+    let grid_line = match (layer, dark) {
+        (MapLayer::Topo, false) => [224u8, 222, 214],
+        (MapLayer::Topo, true) => [38u8, 43, 53],
+        (_, true) => [22u8, 29, 42],
+        (_, false) => [208u8, 216, 228],
     };
-    let horizon = if layer == MapLayer::Satellite || dark {
-        [9u8, 13, 21]
-    } else {
-        [220u8, 228, 238]
+    let horizon = match (layer, dark) {
+        (MapLayer::Topo, false) => [232u8, 236, 242],
+        (MapLayer::Topo, true) => [16u8, 19, 26],
+        (MapLayer::Satellite, _) | (_, true) => [9u8, 13, 21],
+        (_, false) => [220u8, 228, 238],
     };
 
     let anchor_x = f64::from(w) * 0.5;
@@ -1048,11 +1135,11 @@ pub fn render_map_image(
     } else {
         0
     };
-    let fast_mode = camera.dragging || camera.is_fast_transition();
-    let block_2x2 = fast_mode && w >= 800;
+    let fast_filter = camera.dragging || camera.is_fast_transition();
     let row_bytes = w as usize * 4;
+    let w_usize = w as usize;
 
-    let render_scanline = |py: u32, row_slice: &mut [u8], step_x: usize| {
+    let render_scanline = |py: u32, row_slice: &mut [u8]| {
         let v = (f64::from(py) - anchor_y) / h_d;
         let denom = (1.0 + v * k).max(0.18);
         let gf = -v / denom;
@@ -1081,8 +1168,8 @@ pub fn render_map_image(
 
         let mut gx = wx0.rem_euclid(1.0) * row_tiles_n;
         let mut gy = wy0 * row_tiles_n;
-        let dgx = dw_x_step * row_tiles_n * (step_x as f64);
-        let dgy = dw_y_step * row_tiles_n * (step_x as f64);
+        let dgx = dw_x_step * row_tiles_n;
+        let dgy = dw_y_step * row_tiles_n;
 
         let fog_fa: u16 = if horizon_rows > 0 && py < horizon_rows {
             let t = 1.0 - (py as f32 / horizon_rows as f32);
@@ -1097,45 +1184,163 @@ pub fn render_map_image(
         let mut last_label_coord: Option<(u32, u32)> = None;
         let mut last_label: &ResolvedTile = &None;
 
-        let mut px = 0u32;
-        while px < w {
-            if gx >= row_tiles_n {
-                gx -= row_tiles_n;
-            } else if gx < 0.0 {
-                gx += row_tiles_n;
+        let mut px: usize = 0;
+        while px < w_usize {
+            if gx >= row_tiles_n || gx < 0.0 {
+                gx = gx.rem_euclid(row_tiles_n);
             }
 
-            let mut rgb = if gy < 0.0 || gy >= row_tiles_n {
-                bg
-            } else {
-                let tx = (gx.floor() as u32).min(row_max_idx);
-                let ty = (gy.floor() as u32).min(row_max_idx);
+            if gy < 0.0 || gy >= row_tiles_n {
+                let rgb = if fog_fa > 0 {
+                    [
+                        ((u16::from(horizon[0]) * fog_fa + u16::from(bg[0]) * fog_inv) / 255) as u8,
+                        ((u16::from(horizon[1]) * fog_fa + u16::from(bg[1]) * fog_inv) / 255) as u8,
+                        ((u16::from(horizon[2]) * fog_fa + u16::from(bg[2]) * fog_inv) / 255) as u8,
+                    ]
+                } else {
+                    bg
+                };
+                let out_idx = px * 4;
+                row_slice[out_idx] = rgb[0];
+                row_slice[out_idx + 1] = rgb[1];
+                row_slice[out_idx + 2] = rgb[2];
+                row_slice[out_idx + 3] = 255;
+                gx += dgx;
+                gy += dgy;
+                px += 1;
+                continue;
+            }
 
-                if last_base_coord != Some((tx, ty)) {
-                    last_base_coord = Some((tx, ty));
-                    last_base = base_grid.get(&(row_z, tx, ty)).unwrap_or(&None);
+            let tx = (gx.floor() as u32).min(row_max_idx);
+            let ty = (gy.floor() as u32).min(row_max_idx);
+            let fx0 = (gx - f64::from(tx)).clamp(0.0, 0.999_999);
+            let fy0 = (gy - f64::from(ty)).clamp(0.0, 0.999_999);
+            let rem = w_usize - px;
+            let span = tile_span_len(fx0, dgx, rem)
+                .min(tile_span_len(fy0, dgy, rem))
+                .max(1);
+
+            if last_base_coord != Some((tx, ty)) {
+                last_base_coord = Some((tx, ty));
+                last_base = base_grid.get(&(row_z, tx, ty)).unwrap_or(&None);
+            }
+
+            if row_label_z.is_none() && fog_fa == 0 {
+                if let Some((tile, tu0, tv0, sc)) = last_base {
+                    let tw = tile.width as usize;
+                    let th = tile.height as usize;
+                    let stride = tw * 4;
+                    let max_x = (tw - 1) as i64;
+                    let max_y = (th - 1) as i64;
+                    let rgba = &tile.rgba[..];
+
+                    let mut fu = ((f64::from(*tu0) + fx0 * f64::from(*sc)) * (tw as f64) * 65536.0)
+                        .round() as i64;
+                    let mut fv = ((f64::from(*tv0) + fy0 * f64::from(*sc)) * (th as f64) * 65536.0)
+                        .round() as i64;
+                    let dfu = (dgx * f64::from(*sc) * (tw as f64) * 65536.0).round() as i64;
+                    let dfv = (dgy * f64::from(*sc) * (th as f64) * 65536.0).round() as i64;
+
+                    if fast_filter {
+                        for dst in row_slice[px * 4..(px + span) * 4].chunks_exact_mut(4) {
+                            let ix = (fu >> 16).clamp(0, max_x) as usize;
+                            let iy = (fv >> 16).clamp(0, max_y) as usize;
+                            let idx = iy * stride + ix * 4;
+                            dst[0] = rgba[idx];
+                            dst[1] = rgba[idx + 1];
+                            dst[2] = rgba[idx + 2];
+                            dst[3] = 255;
+                            fu += dfu;
+                            fv += dfv;
+                        }
+                    } else {
+                        let mut fu_c = fu - 32768;
+                        let mut fv_c = fv - 32768;
+                        let max_sub_x = max_x << 16;
+                        let max_sub_y = max_y << 16;
+                        for dst in row_slice[px * 4..(px + span) * 4].chunks_exact_mut(4) {
+                            let cx = fu_c.clamp(0, max_sub_x);
+                            let cy = fv_c.clamp(0, max_sub_y);
+                            let x0 = (cx >> 16) as usize;
+                            let y0 = (cy >> 16) as usize;
+                            let x1 = (x0 + 1).min(tw - 1);
+                            let y1 = (y0 + 1).min(th - 1);
+                            let tx_w = SHARP_WEIGHT[((cx >> 8) & 0xFF) as usize];
+                            let ty_w = SHARP_WEIGHT[((cy >> 8) & 0xFF) as usize];
+                            let itx = 256 - tx_w;
+                            let ity = 256 - ty_w;
+                            let w00 = itx * ity;
+                            let w10 = tx_w * ity;
+                            let w01 = itx * ty_w;
+                            let w11 = tx_w * ty_w;
+                            let r0 = y0 * stride;
+                            let r1 = y1 * stride;
+                            let c0 = x0 * 4;
+                            let c1 = x1 * 4;
+                            let p00 = &rgba[r0 + c0..r0 + c0 + 3];
+                            let p10 = &rgba[r0 + c1..r0 + c1 + 3];
+                            let p01 = &rgba[r1 + c0..r1 + c0 + 3];
+                            let p11 = &rgba[r1 + c1..r1 + c1 + 3];
+                            dst[0] = ((u32::from(p00[0]) * w00
+                                + u32::from(p10[0]) * w10
+                                + u32::from(p01[0]) * w01
+                                + u32::from(p11[0]) * w11)
+                                >> 16) as u8;
+                            dst[1] = ((u32::from(p00[1]) * w00
+                                + u32::from(p10[1]) * w10
+                                + u32::from(p01[1]) * w01
+                                + u32::from(p11[1]) * w11)
+                                >> 16) as u8;
+                            dst[2] = ((u32::from(p00[2]) * w00
+                                + u32::from(p10[2]) * w10
+                                + u32::from(p01[2]) * w01
+                                + u32::from(p11[2]) * w11)
+                                >> 16) as u8;
+                            dst[3] = 255;
+                            fu_c += dfu;
+                            fv_c += dfv;
+                        }
+                    }
+                } else {
+                    let mut u = fx0 as f32;
+                    let mut tv = fy0 as f32;
+                    let du = dgx as f32;
+                    let dv = dgy as f32;
+                    for dst in row_slice[px * 4..(px + span) * 4].chunks_exact_mut(4) {
+                        let rgb = if u < 0.02 || tv < 0.02 { grid_line } else { bg };
+                        dst[0] = rgb[0];
+                        dst[1] = rgb[1];
+                        dst[2] = rgb[2];
+                        dst[3] = 255;
+                        u += du;
+                        tv += dv;
+                    }
                 }
-
-                let u = (gx - f64::from(tx)) as f32;
-                let tv = (gy - f64::from(ty)) as f32;
+            } else {
+                for i in 0..span {
+                    let cur_gx = gx + dgx * (i as f64);
+                    let cur_gy = gy + dgy * (i as f64);
+                    let u = (cur_gx - f64::from(tx)) as f32;
+                    let tv = (cur_gy - f64::from(ty)) as f32;
 
                     let mut pixel_rgb = if let Some((tile, tu0, tv0, sc)) = last_base {
                         let su = tu0 + u * *sc;
                         let sv = tv0 + tv * *sc;
-                        let s = if fast_mode {
-                            sample_tile_nearest(tile, su, sv)
+                        if fast_filter {
+                            let s = sample_tile_nearest(tile, su, sv);
+                            [s[0], s[1], s[2]]
                         } else {
-                            sample_tile_bilinear(tile, su, sv)
-                        };
-                        [s[0], s[1], s[2]]
+                            sample_tile_bilinear_rgb(tile, su, sv)
+                        }
+                    } else if u < 0.02 || tv < 0.02 {
+                        grid_line
                     } else {
-                        let near_edge = u < 0.02 || tv < 0.02;
-                        if near_edge { grid_line } else { bg }
+                        bg
                     };
 
                     if let Some(lz) = row_label_z {
-                        let lgx = gx * label_scale_from_base;
-                        let lgy = gy * label_scale_from_base;
+                        let lgx = cur_gx * label_scale_from_base;
+                        let lgy = cur_gy * label_scale_from_base;
                         let ltx = (lgx.floor() as u32).min(row_label_max);
                         let lty = (lgy.floor() as u32).min(row_label_max);
 
@@ -1149,78 +1354,62 @@ pub fn render_map_image(
                         {
                             let lu = lu0 + (lgx - f64::from(ltx)) as f32 * *lsc;
                             let ltv = lv0 + (lgy - f64::from(lty)) as f32 * *lsc;
-                            let sampled = if fast_mode {
+                            let sampled = if fast_filter {
                                 let p = sample_tile_nearest(ltile, lu, ltv);
                                 (p[3] > 0).then_some(p)
                             } else {
                                 sample_overlay_bilinear(ltile, lu, ltv)
                             };
-                        if let Some(lpx) = sampled {
-                            // Overlay tiles are premultiplied RGBA; exact SourceOver onto opaque bg.
-                            let inv = 255 - u16::from(lpx[3]);
-                            pixel_rgb[0] = lpx[0]
-                                .saturating_add(((u16::from(pixel_rgb[0]) * inv + 127) / 255) as u8);
-                            pixel_rgb[1] = lpx[1]
-                                .saturating_add(((u16::from(pixel_rgb[1]) * inv + 127) / 255) as u8);
-                            pixel_rgb[2] = lpx[2]
-                                .saturating_add(((u16::from(pixel_rgb[2]) * inv + 127) / 255) as u8);
+                            if let Some(lpx) = sampled {
+                                let inv = 255 - u16::from(lpx[3]);
+                                pixel_rgb[0] = lpx[0].saturating_add(
+                                    ((u16::from(pixel_rgb[0]) * inv + 127) / 255) as u8,
+                                );
+                                pixel_rgb[1] = lpx[1].saturating_add(
+                                    ((u16::from(pixel_rgb[1]) * inv + 127) / 255) as u8,
+                                );
+                                pixel_rgb[2] = lpx[2].saturating_add(
+                                    ((u16::from(pixel_rgb[2]) * inv + 127) / 255) as u8,
+                                );
+                            }
                         }
                     }
+
+                    if fog_fa > 0 {
+                        pixel_rgb[0] = ((u16::from(horizon[0]) * fog_fa
+                            + u16::from(pixel_rgb[0]) * fog_inv)
+                            / 255) as u8;
+                        pixel_rgb[1] = ((u16::from(horizon[1]) * fog_fa
+                            + u16::from(pixel_rgb[1]) * fog_inv)
+                            / 255) as u8;
+                        pixel_rgb[2] = ((u16::from(horizon[2]) * fog_fa
+                            + u16::from(pixel_rgb[2]) * fog_inv)
+                            / 255) as u8;
+                    }
+
+                    let out_idx = (px + i) * 4;
+                    row_slice[out_idx] = pixel_rgb[0];
+                    row_slice[out_idx + 1] = pixel_rgb[1];
+                    row_slice[out_idx + 2] = pixel_rgb[2];
+                    row_slice[out_idx + 3] = 255;
                 }
-                pixel_rgb
-            };
-
-            if fog_fa > 0 {
-                rgb[0] = ((u16::from(horizon[0]) * fog_fa + u16::from(rgb[0]) * fog_inv) / 255)
-                    as u8;
-                rgb[1] = ((u16::from(horizon[1]) * fog_fa + u16::from(rgb[1]) * fog_inv) / 255)
-                    as u8;
-                rgb[2] = ((u16::from(horizon[2]) * fog_fa + u16::from(rgb[2]) * fog_inv) / 255)
-                    as u8;
             }
 
-            let out_idx = px as usize * 4;
-            row_slice[out_idx] = rgb[0];
-            row_slice[out_idx + 1] = rgb[1];
-            row_slice[out_idx + 2] = rgb[2];
-            row_slice[out_idx + 3] = 255;
-
-            if step_x == 2 && px + 1 < w {
-                row_slice[out_idx + 4] = rgb[0];
-                row_slice[out_idx + 5] = rgb[1];
-                row_slice[out_idx + 6] = rgb[2];
-                row_slice[out_idx + 7] = 255;
-            }
-
-            gx += dgx;
-            gy += dgy;
-            px += step_x as u32;
+            let span_f = span as f64;
+            gx += dgx * span_f;
+            gy += dgy * span_f;
+            px += span;
         }
     };
 
-    // Parallel scanline homography tile rasterizer (2x2 decimation while dragging HiDPI, full native when settled)
-    if block_2x2 {
-        let data = pixmap.data_mut();
-        data.par_chunks_exact_mut(row_bytes * 2)
-            .enumerate()
-            .for_each(|(pair_idx, pair_slice)| {
-                let (row0, row1) = pair_slice.split_at_mut(row_bytes);
-                render_scanline((pair_idx as u32) * 2, row0, 2);
-                row1.copy_from_slice(row0);
-            });
-        if h % 2 == 1 {
-            let start = (h as usize - 1) * row_bytes;
-            render_scanline(h - 1, &mut data[start..start + row_bytes], 2);
-        }
-    } else {
-        pixmap
-            .data_mut()
-            .par_chunks_exact_mut(row_bytes)
-            .enumerate()
-            .for_each(|(py_u, row_slice)| {
-                render_scanline(py_u as u32, row_slice, 1);
-            });
-    }
+    // Parallel scanline homography tile-span fixed-point rasterizer at full native resolution
+    pixmap
+        .data_mut()
+        .par_chunks_exact_mut(row_bytes)
+        .enumerate()
+        .for_each(|(py_u, row_slice)| {
+            render_scanline(py_u as u32, row_slice);
+        });
 
     // Vector overlays via tiny-skia (unselected alternatives first, then selected glow + ribbon + waypoints + arrow)
     for &(_alt_route, alt_idx) in alt_routes {
@@ -2288,5 +2477,171 @@ mod tests {
         check_color(40.016, -105.280, &|r, g, b| r > 180 && g > 90 && b < 40, "Home amber");
         check_color(40.015, -105.278, &|r, g, b| b > 190 && g > 70 && r < 70, "Work blue");
         check_color(40.014, -105.276, &|r, g, b| r > 200 && g > 150 && b < 40, "Favorite gold");
+    }
+
+    #[test]
+    fn pinch_rotate_pan_zooms_rotates_and_locks_midpoint_in_2d_and_3d() {
+        for &tilt in &[0.0_f32, TILT_3D] {
+            let mut cam = MapCamera::default();
+            cam.zoom = 14.0;
+            cam.target_zoom = 14.0;
+            cam.bearing_deg = 0.0;
+            cam.target_bearing_deg = 0.0;
+            cam.tilt = tilt;
+            cam.target_tilt = tilt;
+            cam.anchor_y_frac = if tilt > 0.0 { ANCHOR_Y_3D } else { ANCHOR_Y_2D };
+
+            let (w, h) = (540.0_f32, 800.0_f32);
+            let from_a = (220.0_f32, 420.0_f32);
+            let from_b = (320.0_f32, 420.0_f32);
+            let to_a = (185.0_f32, 405.0_f32);
+            let to_b = (385.0_f32, 405.0_f32);
+            let m0 = ((from_a.0 + from_b.0) * 0.5, (from_a.1 + from_b.1) * 0.5);
+            let m1 = ((to_a.0 + to_b.0) * 0.5, (to_a.1 + to_b.1) * 0.5);
+
+            let (anchor_wx, anchor_wy) = cam.screen_to_world(m0.0, m0.1, w, h);
+            let (north_wx, north_wy) = (cam.center_wx, (cam.center_wy - 0.0005).max(0.0));
+
+            cam.pinch_rotate_pan(from_a, from_b, to_a, to_b, Some(30.0), w, h);
+
+            assert_eq!(cam.mode, CameraMode::FreePan);
+            assert!(
+                (cam.zoom - 15.0).abs() < 1e-6,
+                "expected +1.0 zoom doubling span, got {}",
+                cam.zoom
+            );
+            assert!(
+                (cam.bearing_deg - 330.0).abs() < 1e-6,
+                "expected clockwise twist (+30°) -> bearing 330°, got {}",
+                cam.bearing_deg
+            );
+            let (rx, ry) = cam
+                .world_to_screen(anchor_wx, anchor_wy, w, h)
+                .expect("anchor on screen");
+            assert!(
+                (rx - m1.0).abs() < 0.5 && (ry - m1.1).abs() < 0.5,
+                "midpoint drifted in tilt={tilt}: expected ({},{}), got ({rx},{ry})",
+                m1.0,
+                m1.1
+            );
+            let (nx, ny) = cam
+                .world_to_screen(north_wx, north_wy, w, h)
+                .expect("north point on screen");
+            let (cx, cy) = cam
+                .world_to_screen(cam.center_wx, cam.center_wy, w, h)
+                .expect("center on screen");
+            assert!(
+                nx > cx && ny < cy,
+                "expected North point to rotate clockwise into top-right (+x, -y) from center ({cx},{cy}), got ({nx},{ny})"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_span_rasterizer_renders_rotated_3d_cleanly_in_drag_and_settled_modes() {
+        let temp_dir = std::env::temp_dir().join("gx470-tile-span-bench");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let tiles = TileCache::new_with_mapbox(temp_dir.clone(), Some("pk.test".to_string()));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let mut cam = MapCamera::default();
+        let (cw, cy) = lat_lon_to_world(40.015975, -105.278528);
+        cam.center_wx = cw;
+        cam.center_wy = cy;
+        cam.zoom = 15.0;
+        cam.target_zoom = 15.0;
+        cam.bearing_deg = 135.0;
+        cam.target_bearing_deg = 135.0;
+        cam.tilt = TILT_3D;
+        cam.target_tilt = TILT_3D;
+        cam.anchor_y_frac = ANCHOR_Y_3D;
+
+        let mut rgba = vec![0u8; 512 * 512 * 4];
+        for y in 0..512usize {
+            for x in 0..512usize {
+                let idx = (y * 512 + x) * 4;
+                rgba[idx] = if (x + y) % 64 < 4 { 210 } else { 36 };
+                rgba[idx + 1] = 64;
+                rgba[idx + 2] = 112;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let sample_tile = DecodedTile {
+            width: 512,
+            height: 512,
+            rgba: std::sync::Arc::new(rgba),
+            has_opaque_pixels: true,
+        };
+        for z in 13..=16u8 {
+            let n = (1u32 << z) as i64;
+            let cx_t = (cw * n as f64).floor() as i64;
+            let cy_t = (cy * n as f64).floor() as i64;
+            for dy in -2..=2i64 {
+                for dx in -2..=2i64 {
+                    tiles.insert_for_test(
+                        TileKey {
+                            style: TileStyle::VectorDark,
+                            z,
+                            x: (cx_t + dx).rem_euclid(n) as u32,
+                            y: (cy_t + dy).clamp(0, n - 1) as u32,
+                        },
+                        sample_tile.clone(),
+                    );
+                }
+            }
+        }
+
+        let mut pm = Pixmap::new(900, 1600).expect("900x1600 pixmap");
+
+        cam.dragging = true;
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let _ = render_map_image(
+                &mut pm,
+                &cam,
+                &tiles,
+                rt.handle(),
+                MapLayer::Vector,
+                true,
+                None,
+                None,
+                &[],
+                0,
+                &[],
+                None,
+            );
+        }
+        let drag_ms = t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let px_mid_drag = pm.pixel(450, 900).unwrap();
+        assert_eq!(px_mid_drag.alpha(), 255);
+        assert!(px_mid_drag.blue() >= 100, "expected tile blue channel in drag mode, got {px_mid_drag:?}");
+
+        cam.dragging = false;
+        let t1 = Instant::now();
+        for _ in 0..3 {
+            let _ = render_map_image(
+                &mut pm,
+                &cam,
+                &tiles,
+                rt.handle(),
+                MapLayer::Vector,
+                true,
+                None,
+                None,
+                &[],
+                0,
+                &[],
+                None,
+            );
+        }
+        let settled_ms = t1.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let px_mid_settled = pm.pixel(450, 900).unwrap();
+        assert_eq!(px_mid_settled.alpha(), 255);
+        assert!(
+            px_mid_settled.blue() >= 100,
+            "expected tile blue channel in settled mode, got {px_mid_settled:?}"
+        );
+        eprintln!("[bench] 900x1600 rotated 3D: drag={drag_ms:.2}ms/frame settled={settled_ms:.2}ms/frame");
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

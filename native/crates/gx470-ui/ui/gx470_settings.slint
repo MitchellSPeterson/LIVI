@@ -4,6 +4,8 @@
 import { GxTheme } from "theme.slint";
 import { Gx470State } from "gx470_state.slint";
 import { Gx470YtmState } from "gx470_ytm.slint";
+import { Gx470CommsState } from "gx470_comms.slint";
+import { Keyboard } from "../../livi-ui/ui/keyboard.slint";
 import { SettingsView, SettingsState, ScreenKind } from "../../livi-ui/ui/settings/view.slint";
 
 export component Gx470SettingsView inherits Rectangle {
@@ -23,6 +25,7 @@ export component Gx470SettingsView inherits Rectangle {
                 padding-right: 18px;
                 padding-top: 10px;
                 padding-bottom: 4px;
+                spacing: 10px;
 
                 ytm-acct-card := Rectangle {
                     property <bool> parked: Gx470State.gear-label == "P" || Gx470State.gear-label == "";
@@ -351,6 +354,427 @@ export component Gx470SettingsView inherits Rectangle {
                                 signout-ta := TouchArea {
                                     clicked => {
                                         Gx470YtmState.sign-out();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Communications & Tailscale / BT MAP Bridge Card
+                comms-bridge-card := Rectangle {
+                    property <bool> is-live-tailscale: Gx470CommsState.gmessages-url != "" && Gx470CommsState.bridge-online;
+                    property <string> badge-text: Gx470CommsState.bridge-connecting
+                        ? "Syncing…"
+                        : (!Gx470CommsState.bridge-online
+                            ? "Offline"
+                            : (Gx470CommsState.gmessages-url != "" ? "Tailscale" : "Demo"));
+
+                    height: comms-card-col.preferred-height;
+                    border-radius: 18px;
+                    background: GxTheme.surface;
+                    border-width: 1px;
+                    border-color: GxTheme.hairline-strong;
+                    clip: true;
+
+                    Rectangle {
+                        x: 16px;
+                        y: 0px;
+                        width: parent.width - 32px;
+                        height: 1px;
+                        background: GxTheme.specular;
+                    }
+
+                    comms-card-col := VerticalLayout {
+                        width: parent.width;
+                        padding: 14px;
+                        spacing: 10px;
+
+                        // Clickable Header Row (expands/collapses card)
+                        Rectangle {
+                            height: 40px;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                Rectangle {
+                                    width: 38px;
+                                    height: 38px;
+                                    y: 1px;
+                                    border-radius: 12px;
+                                    background: comms-bridge-card.is-live-tailscale
+                                        ? GxTheme.ok-soft
+                                        : (Gx470CommsState.bridge-online ? GxTheme.cool-soft : GxTheme.heat-soft);
+                                    border-width: 1px;
+                                    border-color: comms-bridge-card.is-live-tailscale
+                                        ? GxTheme.ok-border
+                                        : (Gx470CommsState.bridge-online ? GxTheme.cool-border : GxTheme.heat-border);
+
+                                    Path {
+                                        width: 18px;
+                                        height: 18px;
+                                        x: 10px;
+                                        y: 10px;
+                                        viewbox-width: 24;
+                                        viewbox-height: 24;
+                                        commands: "M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H5.17L4 17.17V4h16v12z";
+                                        fill: comms-bridge-card.is-live-tailscale
+                                            ? GxTheme.accent-ok
+                                            : (Gx470CommsState.bridge-online ? GxTheme.accent-cool-fg : GxTheme.accent-heat-fg);
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "Communications & Bridges";
+                                        color: GxTheme.text-primary;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: Gx470CommsState.bridge-status
+                                            + " · "
+                                            + (Gx470CommsState.hfp-connected ? "HFP Ready" : "HFP Off");
+                                        color: GxTheme.text-muted;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: c-pill-txt.preferred-width + 16px;
+                                    height: 24px;
+                                    y: 8px;
+                                    border-radius: 12px;
+                                    background: comms-bridge-card.is-live-tailscale
+                                        ? GxTheme.ok-soft
+                                        : (Gx470CommsState.bridge-connecting
+                                            ? GxTheme.cool-soft
+                                            : (Gx470CommsState.bridge-online ? GxTheme.chip-bg : GxTheme.heat-soft));
+                                    border-width: 1px;
+                                    border-color: comms-bridge-card.is-live-tailscale
+                                        ? GxTheme.ok-border
+                                        : (Gx470CommsState.bridge-connecting
+                                            ? GxTheme.cool-border
+                                            : (Gx470CommsState.bridge-online ? GxTheme.hairline-strong : GxTheme.heat-border));
+
+                                    c-pill-txt := Text {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        text: comms-bridge-card.badge-text;
+                                        color: comms-bridge-card.is-live-tailscale
+                                            ? GxTheme.accent-ok
+                                            : (Gx470CommsState.bridge-connecting
+                                                ? GxTheme.accent-cool-fg
+                                                : (Gx470CommsState.bridge-online ? GxTheme.text-secondary : GxTheme.accent-heat-fg));
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Image {
+                                    width: 16px;
+                                    height: 16px;
+                                    y: 12px;
+                                    source: Gx470CommsState.settings-expanded
+                                        ? @image-url("../../livi-ui/ui/icons/ExpandLess.svg")
+                                        : @image-url("../../livi-ui/ui/icons/ExpandMore.svg");
+                                    colorize: GxTheme.text-secondary;
+                                }
+                            }
+
+                            expand-comms-ta := TouchArea {
+                                clicked => {
+                                    Gx470CommsState.settings-expanded = !Gx470CommsState.settings-expanded;
+                                    if (!Gx470CommsState.settings-expanded) {
+                                        Gx470CommsState.settings-keyboard-open = false;
+                                        Keyboard.close();
+                                    }
+                                }
+                            }
+                        }
+
+                        if Gx470CommsState.settings-expanded: VerticalLayout {
+                            spacing: 10px;
+
+                            // Status detail panel
+                            Rectangle {
+                                height: c-det-col.preferred-height;
+                                border-radius: 12px;
+                                background: GxTheme.surface-elevated;
+                                border-width: 1px;
+                                border-color: GxTheme.hairline;
+
+                                c-det-col := VerticalLayout {
+                                    width: parent.width;
+                                    padding: 10px;
+                                    spacing: 3px;
+
+                                    Text {
+                                        text: Gx470CommsState.bridge-detail != ""
+                                            ? Gx470CommsState.bridge-detail
+                                            : "Configure your home server Tailscale URL to sync SMS/RCS live.";
+                                        color: GxTheme.text-secondary;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: "Calls: " + Gx470CommsState.hfp-device-name
+                                            + (Gx470CommsState.hfp-battery-pct > 0
+                                                ? (" · Battery " + Gx470CommsState.hfp-battery-pct + "%")
+                                                : "");
+                                        color: GxTheme.text-muted;
+                                        font-size: 10.5px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            // Google Messages Tailscale URL input
+                            VerticalLayout {
+                                spacing: 4px;
+
+                                Text {
+                                    text: "HOME SERVER BRIDGE URL (TAILSCALE OR MATRIX)";
+                                    color: GxTheme.text-muted;
+                                    font-size: 9px;
+                                    font-weight: 600;
+                                    letter-spacing: 0.9px;
+                                }
+
+                                Rectangle {
+                                    height: 40px;
+                                    border-radius: 11px;
+                                    background: GxTheme.surface-elevated;
+                                    border-width: 1px;
+                                    border-color: bridge-url-input.has-focus ? GxTheme.cool-border : GxTheme.hairline-strong;
+
+                                    HorizontalLayout {
+                                        padding-left: 11px;
+                                        padding-right: 8px;
+                                        spacing: 6px;
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 40px;
+
+                                            if Gx470CommsState.gmessages-url == "": Text {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text: "http://home-server:18480";
+                                                color: GxTheme.text-muted;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            bridge-url-input := TextInput {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                text <=> Gx470CommsState.gmessages-url;
+                                                color: GxTheme.text-primary;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                single-line: true;
+                                                accepted => {
+                                                    Gx470CommsState.settings-keyboard-open = false;
+                                                    Gx470CommsState.save-bridge-config(
+                                                        self.text,
+                                                        Gx470CommsState.auto-read-incoming,
+                                                        Gx470CommsState.bt-map-enabled
+                                                    );
+                                                }
+                                                changed has-focus => {
+                                                    if (self.has-focus && Keyboard.available && !Gx470CommsState.settings-keyboard-open) {
+                                                        Gx470CommsState.settings-keyboard-open = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if Gx470CommsState.gmessages-url != "": Rectangle {
+                                            width: 26px;
+                                            height: 26px;
+                                            y: 7px;
+                                            border-radius: 13px;
+                                            background: url-clr-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+
+                                            Image {
+                                                width: 13px;
+                                                height: 13px;
+                                                x: 6.5px;
+                                                y: 6.5px;
+                                                source: @image-url("../../livi-ui/ui/icons/CloseOutlined.svg");
+                                                colorize: GxTheme.text-secondary;
+                                            }
+
+                                            url-clr-ta := TouchArea {
+                                                clicked => {
+                                                    Gx470CommsState.gmessages-url = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Preferences toggle pills
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 34px;
+                                    border-radius: 11px;
+                                    background: sar-ta.pressed
+                                        ? GxTheme.surface-pressed
+                                        : (Gx470CommsState.auto-read-incoming ? GxTheme.cool-soft : GxTheme.chip-bg);
+                                    border-width: 1px;
+                                    border-color: Gx470CommsState.auto-read-incoming
+                                        ? GxTheme.cool-border
+                                        : GxTheme.hairline;
+
+                                    Text {
+                                        text: Gx470CommsState.auto-read-incoming ? "Auto-Read: ON" : "Auto-Read Texts";
+                                        color: Gx470CommsState.auto-read-incoming
+                                            ? GxTheme.accent-cool-fg
+                                            : GxTheme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    sar-ta := TouchArea {
+                                        clicked => {
+                                            Gx470CommsState.save-bridge-config(
+                                                Gx470CommsState.gmessages-url,
+                                                !Gx470CommsState.auto-read-incoming,
+                                                Gx470CommsState.bt-map-enabled
+                                            );
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 34px;
+                                    border-radius: 11px;
+                                    background: sbm-ta.pressed
+                                        ? GxTheme.surface-pressed
+                                        : (Gx470CommsState.bt-map-enabled ? GxTheme.ok-soft : GxTheme.chip-bg);
+                                    border-width: 1px;
+                                    border-color: Gx470CommsState.bt-map-enabled
+                                        ? GxTheme.ok-border
+                                        : GxTheme.hairline;
+
+                                    Text {
+                                        text: Gx470CommsState.bt-map-enabled ? "BT MAP Fallback: ON" : "BT MAP: OFF";
+                                        color: Gx470CommsState.bt-map-enabled
+                                            ? GxTheme.accent-ok
+                                            : GxTheme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    sbm-ta := TouchArea {
+                                        clicked => {
+                                            Gx470CommsState.save-bridge-config(
+                                                Gx470CommsState.gmessages-url,
+                                                Gx470CommsState.auto-read-incoming,
+                                                !Gx470CommsState.bt-map-enabled
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Actions row
+                            HorizontalLayout {
+                                height: 38px;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    horizontal-stretch: 2;
+                                    height: 38px;
+                                    border-radius: 12px;
+                                    background: save-br-ta.pressed ? GxTheme.primary-pressed : GxTheme.text-primary;
+
+                                    Text {
+                                        text: Gx470CommsState.gmessages-url != "" ? "Save & Connect" : "Save Config";
+                                        color: GxTheme.on-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    save-br-ta := TouchArea {
+                                        clicked => {
+                                            Gx470CommsState.settings-keyboard-open = false;
+                                            Keyboard.close();
+                                            Gx470CommsState.save-bridge-config(
+                                                Gx470CommsState.gmessages-url,
+                                                Gx470CommsState.auto-read-incoming,
+                                                Gx470CommsState.bt-map-enabled
+                                            );
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 38px;
+                                    border-radius: 12px;
+                                    background: sync-br-ta.pressed ? GxTheme.surface-pressed : GxTheme.chip-bg;
+                                    border-width: 1px;
+                                    border-color: GxTheme.hairline-strong;
+
+                                    Text {
+                                        text: "Sync Now";
+                                        color: GxTheme.text-primary;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    sync-br-ta := TouchArea {
+                                        clicked => {
+                                            Gx470CommsState.reconnect-bridge();
+                                        }
+                                    }
+                                }
+
+                                if Gx470CommsState.gmessages-url != "": Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 38px;
+                                    border-radius: 12px;
+                                    background: demo-br-ta.pressed ? GxTheme.surface-pressed : GxTheme.danger-soft;
+                                    border-width: 1px;
+                                    border-color: GxTheme.danger-border;
+
+                                    Text {
+                                        text: "Use Demo";
+                                        color: GxTheme.accent-rec;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    demo-br-ta := TouchArea {
+                                        clicked => {
+                                            Gx470CommsState.settings-keyboard-open = false;
+                                            Keyboard.close();
+                                            Gx470CommsState.clear-bridge-url();
+                                        }
                                     }
                                 }
                             }
